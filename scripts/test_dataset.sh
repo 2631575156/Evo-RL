@@ -1,0 +1,15 @@
+lerobot-train \
+  --dataset.repo_id=arx_x5_demonstrations \
+  --dataset.root=/mnt/data/dataset/lerobot/arx_x5_single_demonstrations \
+  --dataset.use_imagenet_stats=false \
+  --policy.type=pi05 \
+  --policy.pretrained_path=lerobot/pi05_base \
+  --policy.empty_cameras=1 \
+  --output_dir=./outputs/train/pi05_smoke_test0 \
+  --job_name=pi05_smoke \
+  --steps=200 \
+  --batch_size=4 \
+  --policy.dtype=bfloat16 \
+  --policy.gradient_checkpointing=true \
+  --policy.device=cuda \
+  --policy.push_to_hub=false

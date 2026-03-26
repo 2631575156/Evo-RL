@@ -23,6 +23,7 @@ set -euo pipefail
 
 DATASET_ROOT="${DATASET_ROOT:-/mnt/data/dataset/lerobot/ARX5/arx5_subset}"
 OUT="${OUT:-./outputs/train/pi05_arx5_subset}"
+PRETRAINED_PATH="${PRETRAINED_PATH:-lerobot/pi05_base}"
 if [[ -z "${NUM_GPUS:-}" ]]; then
   NUM_GPUS="$(
     python3 -c 'import torch; n=torch.cuda.device_count(); print(n if n>0 else 1)' 2>/dev/null || echo 1
@@ -49,6 +50,8 @@ ARGS=(
   --policy.gradient_checkpointing=true
   --policy.device=cuda
   --policy.push_to_hub=false
+  --wandb.enable=true
+  --wandb.disable_artifact=true
 )
 
 if [[ "${NUM_GPUS}" -gt 1 ]]; then
