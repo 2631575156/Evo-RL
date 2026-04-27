@@ -219,6 +219,13 @@ lerobot-value-infer="lerobot.scripts.lerobot_value_infer:main"
 lerobot-dataset-report="lerobot.scripts.lerobot_dataset_report:main"
 lerobot-arx5-infer="lerobot.scripts.lerobot_arx5_infer:main"
 lerobot-arx5-dual-infer="lerobot.scripts.lerobot_arx5_dual_infer:main"
+rlt-record="lerobot.scripts.rlt_record:main"
+rlt-process-dataset="lerobot.scripts.rlt_process_dataset:main"
+rlt-token-train="lerobot.scripts.rlt_token_train:main"
+rlt-warmup-collect="lerobot.scripts.rlt_warmup_collect:main"
+rlt-online-train="lerobot.scripts.rlt_online_train:main"
+rlt-eval="lerobot.scripts.rlt_eval:main"
+rlt-export="lerobot.scripts.rlt_export:main"
 
 # ---------------- Tool Configurations ----------------
 [tool.setuptools.packages.find]
