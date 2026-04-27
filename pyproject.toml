@@ -219,6 +219,9 @@ lerobot-value-infer="lerobot.scripts.lerobot_value_infer:main"
 lerobot-dataset-report="lerobot.scripts.lerobot_dataset_report:main"
 lerobot-arx5-infer="lerobot.scripts.lerobot_arx5_infer:main"
 lerobot-arx5-dual-infer="lerobot.scripts.lerobot_arx5_dual_infer:main"
+rlt-collect="lerobot.scripts.rlt_collect:main"
+rlt-token-train="lerobot.scripts.rlt_token_train:main"
+rlt-policy-train="lerobot.scripts.rlt_policy_train:main"
 
 # ---------------- Tool Configurations ----------------
 [tool.setuptools.packages.find]
