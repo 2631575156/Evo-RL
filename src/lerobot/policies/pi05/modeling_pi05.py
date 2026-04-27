@@ -47,6 +47,8 @@ from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
+    OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
+    OBS_LANGUAGE_SUBTASK_TOKENS,
     OBS_LANGUAGE_TOKENS,
     OPENPI_ATTENTION_MASK_VALUE,
 )
@@ -776,6 +778,58 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return F.mse_loss(u_t, v_t, reduction="none")
 
+    def forward_subtask_lm_logits(
+        self,
+        images,
+        img_masks,
+        tokens,
+        masks,
+        subtask_tokens,
+        subtask_masks,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Compute autoregressive LM logits over subtask tokens (teacher forcing)."""
+        if subtask_tokens.shape[1] < 2:
+            raise ValueError(
+                "subtask token sequence length must be >= 2 for next-token cross-entropy training."
+            )
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        subtask_inputs = subtask_tokens[:, :-1]
+        subtask_targets = subtask_tokens[:, 1:]
+        subtask_target_masks = subtask_masks[:, 1:].to(dtype=torch.bool)
+        subtask_input_masks = subtask_masks[:, :-1].to(dtype=torch.bool)
+
+        subtask_embs = self.paligemma_with_expert.embed_language_tokens(subtask_inputs)
+        subtask_embs = subtask_embs * math.sqrt(subtask_embs.shape[-1])
+        if (
+            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+            == torch.bfloat16
+        ):
+            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+            subtask_embs = subtask_embs.to(dtype=torch.bfloat16)
+
+        full_embs = torch.cat([prefix_embs, subtask_embs], dim=1)
+        full_pad_masks = torch.cat([prefix_pad_masks, subtask_input_masks], dim=1)
+        full_att_masks = torch.cat([prefix_att_masks, subtask_input_masks], dim=1)
+
+        att_2d_masks = make_att_2d_masks(full_pad_masks, full_att_masks)
+        position_ids = torch.cumsum(full_pad_masks, dim=1) - 1
+        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
+
+        (prefix_out, _), _ = self.paligemma_with_expert.forward(
+            attention_mask=att_2d_masks_4d,
+            position_ids=position_ids,
+            past_key_values=None,
+            inputs_embeds=[full_embs, None],
+            use_cache=False,
+            adarms_cond=[None, None],
+        )
+
+        hidden = prefix_out[:, -subtask_inputs.shape[1] :, :]
+        lm_head = self.paligemma_with_expert.paligemma.lm_head
+        logits = lm_head(hidden)
+        return logits, subtask_targets, subtask_target_masks
+
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
         self,
@@ -1277,6 +1331,27 @@ class PI05Policy(PreTrainedPolicy):
             loss = losses.mean()
             loss_dict["loss"] = loss.item()
             return loss, loss_dict
+
+    def forward_subtask_logits(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        subtask_token_key: str = OBS_LANGUAGE_SUBTASK_TOKENS,
+        subtask_mask_key: str = OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return LM logits, next-token labels and mask for subtask CE."""
+        images, img_masks = self._preprocess_images(batch)
+        tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+        subtask_tokens = batch[subtask_token_key]
+        subtask_masks = batch[subtask_mask_key]
+        return self.model.forward_subtask_lm_logits(
+            images,
+            img_masks,
+            tokens,
+            masks,
+            subtask_tokens,
+            subtask_masks,
+        )
 
     def _get_default_peft_targets(self) -> dict[str, any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""

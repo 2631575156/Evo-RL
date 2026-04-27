@@ -15,10 +15,10 @@
 
 python -u -m lerobot.scripts.lerobot_arx5_dual_infer   \
 --task "Fold the towel and put it on the edge of the table"   \
---policy-path checkpoints/socks400_0416 \
+--policy-path checkpoints/mid300_352ep_0426/pretrained_model \
 --left-can-port can0 \
 --right-can-port can1 \
---cameras base:254322073516 left_wrist:352122273239  right_wrist:352122274400 \
+--cameras base:254322073516 left_wrist:409122272986  right_wrist:260522277985 \
 --cam-width 424 --cam-height 240 \
 --duration 0.05 \
 --raw-train-record-dir /home/user/workspace/zsj/datasets/arx5/raw_socks_robot \
