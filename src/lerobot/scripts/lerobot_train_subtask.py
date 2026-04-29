@@ -123,12 +123,13 @@ def update_policy(
             loss, output_dict = policy.forward(batch)
 
         if enable_subtask_ce:
-            if not hasattr(policy, "forward_subtask_logits"):
+            subtask_ce_policy = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
+            if not hasattr(subtask_ce_policy, "forward_subtask_logits"):
                 raise AttributeError(
                     "Current policy does not expose 'forward_subtask_logits'. "
                     "Use a subtask-CE compatible policy (e.g. pi05 with subtask CE support)."
                 )
-            logits, target_tokens, target_mask = policy.forward_subtask_logits(
+            logits, target_tokens, target_mask = subtask_ce_policy.forward_subtask_logits(
                 batch,
                 subtask_token_key=subtask_label_key,
                 subtask_mask_key=subtask_mask_key,
