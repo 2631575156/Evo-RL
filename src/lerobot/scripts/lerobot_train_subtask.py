@@ -109,7 +109,22 @@ def update_policy(
         # Use per-sample loss when RA-BC is enabled for proper weighting
         if rabc_batch_weights is not None:
             # Get per-sample losses
-            per_sample_loss, output_dict = policy.forward(batch, reduction="none")
+            if enable_subtask_ce:
+                try:
+                    per_sample_loss, output_dict = policy.forward(
+                        batch,
+                        reduction="none",
+                        return_subtask_outputs=True,
+                        subtask_token_key=subtask_label_key,
+                        subtask_mask_key=subtask_mask_key,
+                    )
+                except TypeError as exc:
+                    raise AttributeError(
+                        "Current policy does not support opt-in subtask outputs in forward(). "
+                        "Use a subtask-CE compatible policy (e.g. pi05 with subtask CE support)."
+                    ) from exc
+            else:
+                per_sample_loss, output_dict = policy.forward(batch, reduction="none")
 
             # Apply RA-BC weights: L_RA-BC = Σ(w_i * l_i) / (Σw_i + ε)
             # rabc_batch_weights is already normalized to sum to batch_size
@@ -120,20 +135,34 @@ def update_policy(
             output_dict["rabc_num_zero_weight"] = rabc_batch_stats["num_zero_weight"]
             output_dict["rabc_num_full_weight"] = rabc_batch_stats["num_full_weight"]
         else:
-            loss, output_dict = policy.forward(batch)
+            if enable_subtask_ce:
+                try:
+                    loss, output_dict = policy.forward(
+                        batch,
+                        return_subtask_outputs=True,
+                        subtask_token_key=subtask_label_key,
+                        subtask_mask_key=subtask_mask_key,
+                    )
+                except TypeError as exc:
+                    raise AttributeError(
+                        "Current policy does not support opt-in subtask outputs in forward(). "
+                        "Use a subtask-CE compatible policy (e.g. pi05 with subtask CE support)."
+                    ) from exc
+            else:
+                loss, output_dict = policy.forward(batch)
+
+        if output_dict is None:
+            output_dict = {}
 
         if enable_subtask_ce:
-            subtask_ce_policy = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
-            if not hasattr(subtask_ce_policy, "forward_subtask_logits"):
+            logits = output_dict.pop("subtask_logits", None)
+            target_tokens = output_dict.pop("subtask_targets", None)
+            target_mask = output_dict.pop("subtask_target_mask", None)
+            if logits is None or target_tokens is None or target_mask is None:
                 raise AttributeError(
-                    "Current policy does not expose 'forward_subtask_logits'. "
-                    "Use a subtask-CE compatible policy (e.g. pi05 with subtask CE support)."
+                    "Current policy did not return subtask outputs from forward(). "
+                    "Use a subtask-CE compatible policy and enable opt-in subtask forward outputs."
                 )
-            logits, target_tokens, target_mask = subtask_ce_policy.forward_subtask_logits(
-                batch,
-                subtask_token_key=subtask_label_key,
-                subtask_mask_key=subtask_mask_key,
-            )
             logits = logits.to(dtype=torch.float32)
             target_tokens = target_tokens.long()
             target_mask = target_mask.to(dtype=torch.bool)

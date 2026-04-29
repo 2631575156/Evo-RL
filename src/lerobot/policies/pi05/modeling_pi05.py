@@ -1295,7 +1295,15 @@ class PI05Policy(PreTrainedPolicy):
 
         return actions
 
-    def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
+    def forward(
+        self,
+        batch: dict[str, Tensor],
+        reduction: str = "mean",
+        *,
+        return_subtask_outputs: bool = False,
+        subtask_token_key: str = OBS_LANGUAGE_SUBTASK_TOKENS,
+        subtask_mask_key: str = OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
+    ) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training.
 
         Args:
@@ -1325,12 +1333,30 @@ class PI05Policy(PreTrainedPolicy):
             # Return per-sample losses (B,) by averaging over time and action dims
             per_sample_loss = losses.mean(dim=(1, 2))
             loss_dict["loss"] = per_sample_loss.mean().item()
-            return per_sample_loss, loss_dict
+            loss: Tensor = per_sample_loss
         else:
             # Default: return scalar mean loss
             loss = losses.mean()
             loss_dict["loss"] = loss.item()
-            return loss, loss_dict
+
+        if return_subtask_outputs:
+            subtask_tokens = batch[subtask_token_key]
+            subtask_masks = batch[subtask_mask_key]
+            subtask_logits, subtask_targets, subtask_target_masks = self.model.forward_subtask_lm_logits(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                subtask_tokens,
+                subtask_masks,
+            )
+            # Keep tensors in the output dict for training-time loss composition.
+            # Callers should consume/remove these before logging.
+            loss_dict["subtask_logits"] = subtask_logits
+            loss_dict["subtask_targets"] = subtask_targets
+            loss_dict["subtask_target_mask"] = subtask_target_masks
+
+        return loss, loss_dict
 
     def forward_subtask_logits(
         self,
