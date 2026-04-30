@@ -18,6 +18,7 @@
 
 import argparse
 import atexit
+from collections import deque
 import json
 import logging
 import queue
@@ -41,8 +42,10 @@ from PIL import Image
 from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
 from lerobot.cameras.realsense.camera_realsense import RealSenseCamera
 from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
+from lerobot.configs.types import RTCAttentionSchedule
 from lerobot.datasets.utils import build_dataset_frame, combine_feature_dicts, hw_to_dataset_features
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.robots.arx5_follower import ARX5_REAL_STATE_KEYS, ARX5Follower, ARX5FollowerConfig
 from lerobot.robots.arx5_follower.arx5_runtime import Arx5Runtime, SharedARXX5Interface
@@ -262,6 +265,38 @@ def _load_stats(stats_path: Path) -> dict[str, dict[str, list[float]]]:
     return json.loads(stats_path.read_text(encoding="utf-8"))
 
 
+def _configure_policy_rtc(
+    *,
+    policy_cfg: PreTrainedConfig,
+    enabled: bool,
+    execution_horizon: int,
+    max_guidance_weight: float,
+    prefix_attention_schedule: str,
+    debug: bool,
+    debug_maxlen: int,
+) -> None:
+    if not hasattr(policy_cfg, "rtc_config"):
+        raise ValueError(f"Policy type '{policy_cfg.type}' does not expose rtc_config.")
+    policy_cfg.rtc_config = RTCConfig(
+        enabled=bool(enabled),
+        execution_horizon=max(1, int(execution_horizon)),
+        max_guidance_weight=float(max_guidance_weight),
+        prefix_attention_schedule=RTCAttentionSchedule(prefix_attention_schedule),
+        debug=bool(debug),
+        debug_maxlen=int(debug_maxlen),
+    )
+    logger.info(
+        "RTC config prepared: enabled=%s execution_horizon=%d max_guidance_weight=%.2f "
+        "prefix_attention_schedule=%s debug=%s debug_maxlen=%d",
+        policy_cfg.rtc_config.enabled,
+        policy_cfg.rtc_config.execution_horizon,
+        policy_cfg.rtc_config.max_guidance_weight,
+        policy_cfg.rtc_config.prefix_attention_schedule.value,
+        policy_cfg.rtc_config.debug,
+        policy_cfg.rtc_config.debug_maxlen,
+    )
+
+
 def _load_policy_bundle(
     policy_path: str,
     device_override: str | None,
@@ -342,6 +377,47 @@ def _predict_action_chunk(
     return actions
 
 
+def _predict_action_chunk_with_kwargs(
+    *,
+    robot_observation: dict[str, Any],
+    dataset_features: dict[str, dict[str, Any]],
+    policy,
+    preprocessor,
+    postprocessor,
+    device: torch.device,
+    task: str,
+    robot_type: str,
+    execution_horizon: int,
+    use_amp: bool,
+    predict_kwargs: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, float]], torch.Tensor]:
+    predict_kwargs = predict_kwargs or {}
+    observation_frame = build_dataset_frame(dataset_features, robot_observation, prefix=OBS_STR)
+    processed_observation = prepare_observation_for_inference(
+        dict(observation_frame),
+        device,
+        task=task,
+        robot_type=robot_type,
+    )
+    with (
+        torch.inference_mode(),
+        torch.autocast(device_type=device.type) if device.type == "cuda" and use_amp else nullcontext(),
+    ):
+        processed_observation = preprocessor(processed_observation)
+        action_chunk_raw = policy.predict_action_chunk(processed_observation, **predict_kwargs)
+        action_chunk = postprocessor(action_chunk_raw)
+
+    action_names = dataset_features[ACTION]["names"]
+    action_chunk = action_chunk.squeeze(0).to("cpu")
+    action_chunk_raw = action_chunk_raw.squeeze(0).detach().to("cpu")
+    horizon = min(int(execution_horizon), int(action_chunk.shape[0]))
+    actions: list[dict[str, float]] = []
+    for index in range(horizon):
+        row = action_chunk[index]
+        actions.append({name: float(row[offset]) for offset, name in enumerate(action_names)})
+    return actions, action_chunk_raw
+
+
 def _clip_safe_actions(
     actions: list[dict[str, float]],
     current_pose: list[float],
@@ -411,6 +487,223 @@ def _discover_next_round_index(record_dir: Path) -> int:
         except Exception:
             continue
     return (max(indices) + 1) if indices else 0
+
+
+class _RTCRealtimeCoordinator:
+    """Front-end action serving + background RTC replanning."""
+
+    def __init__(
+        self,
+        *,
+        dataset_features: dict[str, dict[str, Any]],
+        policy,
+        preprocessor,
+        postprocessor,
+        device: torch.device,
+        task: str,
+        robot_type: str,
+        use_amp: bool,
+        full_chunk_steps: int,
+        rtc_enabled: bool,
+        step_duration_s: float,
+        s_min: int,
+        latency_buffer_len: int,
+        latency_default_steps: int,
+    ) -> None:
+        self._dataset_features = dataset_features
+        self._policy = policy
+        self._preprocessor = preprocessor
+        self._postprocessor = postprocessor
+        self._device = device
+        self._task = task
+        self._robot_type = robot_type
+        self._use_amp = use_amp
+        self._full_chunk_steps = max(1, int(full_chunk_steps))
+        self._rtc_enabled = bool(rtc_enabled)
+        self._step_duration_s = max(float(step_duration_s), 1e-3)
+        self._s_min = max(1, int(s_min))
+        self._latency_default_steps = max(0, int(latency_default_steps))
+        self._latency_steps = deque(maxlen=max(1, int(latency_buffer_len)))
+
+        self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._t = 0
+        self._observation: dict[str, Any] | None = None
+        self._actions: list[dict[str, float]] = []
+        self._raw_chunk: torch.Tensor | None = None
+        self._fallback_action = {key: 0.0 for key in ARX5_REAL_STATE_KEYS}
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._inference_loop, daemon=True, name="arx5-rtc-replan")
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._condition:
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self._thread = None
+
+    def reset(self) -> None:
+        with self._condition:
+            self._t = 0
+            self._observation = None
+            self._actions = []
+            self._raw_chunk = None
+            self._latency_steps.clear()
+            self._condition.notify_all()
+
+    def bootstrap(self, observation: dict[str, Any]) -> bool:
+        actions, raw_chunk = self._predict_chunk(
+            observation=observation,
+            prev_chunk_left_over=None,
+            inference_delay_steps=0,
+            execution_horizon=self._full_chunk_steps,
+        )
+        if not actions:
+            return False
+        with self._condition:
+            self._t = 0
+            self._observation = dict(observation)
+            self._actions = actions
+            self._raw_chunk = raw_chunk
+            self._condition.notify_all()
+        return True
+
+    def get_action(self, observation: dict[str, Any]) -> dict[str, float]:
+        with self._condition:
+            self._t += 1
+            self._observation = dict(observation)
+            self._condition.notify_all()
+
+            action_index = self._t - 1
+            if 0 <= action_index < len(self._actions):
+                action = self._actions[action_index]
+                self._fallback_action = dict(action)
+                return action
+            if self._actions:
+                logger.warning(
+                    "RTC current chunk exhausted (idx=%d len=%d); falling back to last action.",
+                    action_index,
+                    len(self._actions),
+                )
+                return self._actions[-1]
+            logger.warning("RTC has no action chunk yet; falling back to previous action.")
+            return dict(self._fallback_action)
+
+    def _predict_chunk(
+        self,
+        *,
+        observation: dict[str, Any],
+        prev_chunk_left_over: torch.Tensor | None,
+        inference_delay_steps: int,
+        execution_horizon: int,
+    ) -> tuple[list[dict[str, float]], torch.Tensor | None]:
+        if self._rtc_enabled:
+            actions, raw = _predict_action_chunk_with_kwargs(
+                robot_observation=observation,
+                dataset_features=self._dataset_features,
+                policy=self._policy,
+                preprocessor=self._preprocessor,
+                postprocessor=self._postprocessor,
+                device=self._device,
+                task=self._task,
+                robot_type=self._robot_type,
+                execution_horizon=self._full_chunk_steps,
+                use_amp=self._use_amp,
+                predict_kwargs={
+                    "prev_chunk_left_over": prev_chunk_left_over,
+                    "inference_delay": max(0, int(inference_delay_steps)),
+                    "execution_horizon": max(1, int(execution_horizon)),
+                },
+            )
+            return actions, raw
+
+        actions = _predict_action_chunk(
+            robot_observation=observation,
+            dataset_features=self._dataset_features,
+            policy=self._policy,
+            preprocessor=self._preprocessor,
+            postprocessor=self._postprocessor,
+            device=self._device,
+            task=self._task,
+            robot_type=self._robot_type,
+            execution_horizon=self._full_chunk_steps,
+            use_amp=self._use_amp,
+        )
+        return actions, None
+
+    def _inference_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._condition:
+                ready = self._condition.wait_for(
+                    lambda: self._stop_event.is_set()
+                    or (
+                        self._observation is not None
+                        and len(self._actions) > 0
+                        and self._t >= self._s_min
+                    )
+                )
+                if not ready or self._stop_event.is_set():
+                    continue
+
+                executed_steps = min(self._t, len(self._actions))
+                observation = dict(self._observation)
+                previous_raw = (
+                    None
+                    if self._raw_chunk is None or executed_steps >= int(self._raw_chunk.shape[0])
+                    else self._raw_chunk[executed_steps:].detach()
+                )
+                remaining_horizon = max(1, len(self._actions) - executed_steps)
+                inference_delay_steps = (
+                    max(self._latency_steps)
+                    if len(self._latency_steps) > 0
+                    else self._latency_default_steps
+                )
+
+            infer_start = time.perf_counter()
+            try:
+                actions, raw_chunk = self._predict_chunk(
+                    observation=observation,
+                    prev_chunk_left_over=previous_raw,
+                    inference_delay_steps=inference_delay_steps,
+                    execution_horizon=remaining_horizon,
+                )
+            except Exception:
+                logger.exception("Background RTC replanning failed; keep current action chunk.")
+                time.sleep(0.01)
+                continue
+            elapsed_s = max(0.0, time.perf_counter() - infer_start)
+            elapsed_steps = max(0, int(np.ceil(elapsed_s / self._step_duration_s)))
+            if not actions:
+                logger.warning("RTC replanning returned no action chunk; keeping current chunk.")
+                continue
+
+            with self._condition:
+                if self._stop_event.is_set():
+                    break
+                self._actions = actions
+                self._raw_chunk = raw_chunk
+                self._t = max(0, self._t - executed_steps)
+                self._latency_steps.append(elapsed_steps)
+
+            logger.info(
+                "RTC replan merged: executed_steps=%d remaining_horizon=%d infer_latency=%.4fs "
+                "delay_steps=%d history=%s",
+                executed_steps,
+                remaining_horizon,
+                elapsed_s,
+                elapsed_steps,
+                list(self._latency_steps),
+            )
 
 
 class TrainRawEpisodeRecorder:
@@ -1201,6 +1494,55 @@ def main() -> None:
         ),
     )
     parser.add_argument("--execution-horizon", type=int, default=None)
+    parser.add_argument(
+        "--RTC",
+        action="store_true",
+        default=False,
+        help="Enable LeRobot RTC (Real-Time Chunking) with background replanning.",
+    )
+    parser.add_argument(
+        "--rtc-s-min",
+        type=int,
+        default=None,
+        help="Minimum executed steps before triggering background RTC replanning.",
+    )
+    parser.add_argument(
+        "--rtc-latency-buffer-len",
+        type=int,
+        default=8,
+        help="History length used to conservatively estimate RTC inference delay steps.",
+    )
+    parser.add_argument(
+        "--rtc-latency-default-steps",
+        type=int,
+        default=1,
+        help="Fallback delay steps used before RTC latency history is available.",
+    )
+    parser.add_argument(
+        "--rtc-max-guidance-weight",
+        type=float,
+        default=10.0,
+        help="RTC guidance strength for overlapping action timesteps.",
+    )
+    parser.add_argument(
+        "--rtc-prefix-attention-schedule",
+        type=str,
+        default=RTCAttentionSchedule.EXP.value,
+        choices=[schedule.value for schedule in RTCAttentionSchedule],
+        help="RTC overlap blending schedule.",
+    )
+    parser.add_argument(
+        "--rtc-debug",
+        action="store_true",
+        default=False,
+        help="Enable RTC debug tracking inside the policy.",
+    )
+    parser.add_argument(
+        "--rtc-debug-maxlen",
+        type=int,
+        default=100,
+        help="Maximum RTC debug history length stored inside the policy.",
+    )
     parser.add_argument("--duration", type=float, default=0.1, help="Seconds per action step.")
 
     parser.add_argument("--can-port", type=str, default="can0")
@@ -1267,9 +1609,30 @@ def main() -> None:
         parser.error("SAFE MODE requires keyboard control.")
     if args.execution_horizon is not None and args.execution_horizon <= 0:
         parser.error("--execution-horizon must be positive.")
+    if args.rtc_s_min is not None and args.rtc_s_min <= 0:
+        parser.error("--rtc-s-min must be positive.")
+    if args.rtc_latency_buffer_len <= 0:
+        parser.error("--rtc-latency-buffer-len must be positive.")
+    if args.rtc_latency_default_steps < 0:
+        parser.error("--rtc-latency-default-steps cannot be negative.")
+    if args.rtc_max_guidance_weight <= 0:
+        parser.error("--rtc-max-guidance-weight must be positive.")
+    if args.rtc_debug_maxlen <= 0:
+        parser.error("--rtc-debug-maxlen must be positive.")
 
     logger.info("Loading policy config from %s", args.policy_path)
     policy_cfg = PreTrainedConfig.from_pretrained(args.policy_path)
+    execution_horizon = args.execution_horizon or int(policy_cfg.n_action_steps)
+    if args.RTC or args.rtc_debug:
+        _configure_policy_rtc(
+            policy_cfg=policy_cfg,
+            enabled=args.RTC,
+            execution_horizon=execution_horizon,
+            max_guidance_weight=args.rtc_max_guidance_weight,
+            prefix_attention_schedule=args.rtc_prefix_attention_schedule,
+            debug=args.rtc_debug,
+            debug_maxlen=args.rtc_debug_maxlen,
+        )
     required_policy_camera_keys = _get_required_policy_camera_keys(policy_cfg)
     local_camera_map = _resolve_local_camera_map(policy_cfg)
     camera_specs = _parse_camera_specs(args.cameras)
@@ -1311,12 +1674,12 @@ def main() -> None:
             task=args.task,
             dt_s=args.duration,
         )
-    execution_horizon = args.execution_horizon or int(policy_cfg.n_action_steps)
     keyboard = None if args.no_keyboard else KeyboardListener()
     state = LoopState.RUNNING if keyboard is None else LoopState.STOPPED
     request_next_chunk = keyboard is None or not args.safe_mode
     round_index = _discover_next_round_index(args.record_dir) if args.record_dir is not None else 0
     running = True
+    rtc_coordinator: _RTCRealtimeCoordinator | None = None
 
     try:
         logger.info("Connecting ARX5 runtime.")
@@ -1345,6 +1708,35 @@ def main() -> None:
         policy.reset()
         preprocessor.reset()
         postprocessor.reset()
+        coordinator_ready = False
+        control_step_index = 0
+        if args.RTC:
+            rtc_s_min = args.rtc_s_min if args.rtc_s_min is not None else max(1, int(execution_horizon))
+            rtc_coordinator = _RTCRealtimeCoordinator(
+                dataset_features=dataset_features,
+                policy=policy,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                device=device,
+                task=args.task,
+                robot_type=robot.robot_type,
+                use_amp=policy_cfg.use_amp,
+                full_chunk_steps=int(policy_cfg.n_action_steps),
+                rtc_enabled=args.RTC,
+                step_duration_s=args.duration,
+                s_min=rtc_s_min,
+                latency_buffer_len=args.rtc_latency_buffer_len,
+                latency_default_steps=args.rtc_latency_default_steps,
+            )
+            rtc_coordinator.start()
+            logger.info(
+                "RTC runtime enabled: execution_horizon=%d s_min=%d latency_buffer_len=%d "
+                "latency_default_steps=%d",
+                execution_horizon,
+                rtc_s_min,
+                args.rtc_latency_buffer_len,
+                args.rtc_latency_default_steps,
+            )
 
         while running:
             if keyboard is not None:
@@ -1368,6 +1760,9 @@ def main() -> None:
                     policy.reset()
                     preprocessor.reset()
                     postprocessor.reset()
+                    if rtc_coordinator is not None:
+                        rtc_coordinator.reset()
+                        coordinator_ready = False
                     state = LoopState.STOPPED
                     request_next_chunk = False if args.safe_mode else True
                     continue
@@ -1375,6 +1770,15 @@ def main() -> None:
                     policy.reset()
                     preprocessor.reset()
                     postprocessor.reset()
+                    if rtc_coordinator is not None:
+                        rtc_coordinator.reset()
+                        coordinator_ready = False
+                if previous_state == LoopState.RUNNING and state != LoopState.RUNNING:
+                    if rtc_coordinator is not None:
+                        rtc_coordinator.reset()
+                        coordinator_ready = False
+                    if raw_recorder is not None:
+                        raw_recorder.finish_active_segment()
             if not running:
                 break
             if state != LoopState.RUNNING:
@@ -1386,6 +1790,65 @@ def main() -> None:
 
             observation = robot.get_observation()
             current_pose = [observation[key] for key in ARX5_REAL_STATE_KEYS]
+            if args.RTC:
+                if rtc_coordinator is None:
+                    raise RuntimeError("RTC coordinator was not initialized.")
+                if not coordinator_ready:
+                    bootstrap_start = time.perf_counter()
+                    if not rtc_coordinator.bootstrap(observation):
+                        logger.warning("RTC bootstrap did not return actions; retrying.")
+                        time.sleep(0.02)
+                        continue
+                    coordinator_ready = True
+                    logger.info(
+                        "RTC initial chunk ready in %.4fs; entering step-wise control.",
+                        time.perf_counter() - bootstrap_start,
+                    )
+
+                action = rtc_coordinator.get_action(observation)
+                if args.safe_mode:
+                    action = _clip_safe_actions(
+                        [action],
+                        current_pose=current_pose,
+                        max_joint_step=args.max_joint_step,
+                    )[0]
+                    request_next_chunk = False
+
+                logger.info(
+                    "RTC step=%d gripper=%.4f",
+                    control_step_index,
+                    float(action[ARX5_REAL_STATE_KEYS[-1]]),
+                )
+                _log_predicted_actions([action])
+
+                if args.record_dir is not None:
+                    round_dir = _save_chunk_io(
+                        record_dir=args.record_dir,
+                        round_index=round_index,
+                        observation=observation,
+                        current_joint_state=robot.get_joint_vector(),
+                        actions=[action],
+                        camera_names=camera_names,
+                    )
+                    logger.info("Saved RTC control step %d to %s", round_index, round_dir)
+                    round_index += 1
+                    if args.safe_mode:
+                        logger.info("SAFE MODE: press [I] for the next step.")
+                    if raw_recorder is None:
+                        continue
+
+                if raw_recorder is not None and raw_recorder.recording_active and not raw_recorder.is_segment_active():
+                    raw_recorder.start_policy_segment()
+                step_start = time.perf_counter()
+                robot.send_action(action)
+                if raw_recorder is not None and raw_recorder.recording_active:
+                    raw_recorder.record_policy_step(action_dict=action, observation=observation)
+                precise_sleep(max(args.duration - (time.perf_counter() - step_start), 0.0))
+                control_step_index += 1
+                if args.safe_mode and state == LoopState.RUNNING:
+                    logger.info("SAFE MODE: press [I] for the next step.")
+                continue
+
             actions = _predict_action_chunk(
                 robot_observation=observation,
                 dataset_features=dataset_features,
@@ -1440,6 +1903,8 @@ def main() -> None:
             if args.safe_mode and state == LoopState.RUNNING:
                 logger.info("SAFE MODE: press [I] for the next chunk.")
     finally:
+        if rtc_coordinator is not None:
+            rtc_coordinator.stop()
         if raw_recorder is not None:
             # Best-effort flush; episode success label may still be missing if you exit before pressing [D].
             try:

@@ -38,7 +38,7 @@ from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
 from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.configs.policies import PreTrainedConfig
-from lerobot.configs.types import FeatureType
+from lerobot.configs.types import FeatureType, RTCAttentionSchedule
 from lerobot.datasets.utils import combine_feature_dicts, hw_to_dataset_features
 from lerobot.robots.arx5_follower.arx5_client import ARX5ArmClient
 from lerobot.robots.arx5_follower.config_arx5_follower import ARX5FollowerConfigBase
@@ -49,6 +49,7 @@ from lerobot.scripts.lerobot_arx5_infer import (
     KeyboardListener,
     LoopState,
     TrainRawEpisodeRecorder,
+    _configure_policy_rtc,
     _discover_next_round_index,
     _ensure_vr2robot_import,
     _list_realsense_cameras,
@@ -892,6 +893,16 @@ class _RTCRealtimeCoordinator:
                 self._t = max(0, self._t - executed_steps)
                 self._latency_steps.append(elapsed_steps)
 
+            logger.info(
+                "RTC 融合：executed_steps=%d remaining_horizon=%d infer_latency=%.4fs "
+                "delay_steps=%d history=%s",
+                executed_steps,
+                remaining_horizon,
+                elapsed_s,
+                elapsed_steps,
+                list(self._latency_steps),
+            )
+
 
 def _execute_dual_action_step(
     *,
@@ -1287,6 +1298,31 @@ def main() -> None:
         default=1,
         help="Fallback delay (steps) used before latency history is available.",
     )
+    parser.add_argument(
+        "--rtc-max-guidance-weight",
+        type=float,
+        default=10.0,
+        help="RTC guidance strength for overlapping action timesteps.",
+    )
+    parser.add_argument(
+        "--rtc-prefix-attention-schedule",
+        type=str,
+        default=RTCAttentionSchedule.EXP.value,
+        choices=[schedule.value for schedule in RTCAttentionSchedule],
+        help="RTC overlap blending schedule.",
+    )
+    parser.add_argument(
+        "--rtc-debug",
+        action="store_true",
+        default=False,
+        help="Enable RTC debug tracking inside the policy.",
+    )
+    parser.add_argument(
+        "--rtc-debug-maxlen",
+        type=int,
+        default=100,
+        help="Maximum RTC debug history length stored inside the policy.",
+    )
     parser.add_argument("--duration", type=float, default=0.1, help="Seconds per action step.")
 
     parser.add_argument("--left-can-port", type=str, default=DEFAULT_LEFT_CAN_PORT)
@@ -1374,6 +1410,10 @@ def main() -> None:
         parser.error("--rtc-latency-buffer-len 必须为正数。")
     if args.rtc_latency_default_steps < 0:
         parser.error("--rtc-latency-default-steps 不能为负数。")
+    if args.rtc_max_guidance_weight <= 0:
+        parser.error("--rtc-max-guidance-weight 必须为正数。")
+    if args.rtc_debug_maxlen <= 0:
+        parser.error("--rtc-debug-maxlen 必须为正数。")
     if args.safe_mode and args.no_keyboard:
         parser.error("安全模式需要键盘控制。")
 
@@ -1429,6 +1469,18 @@ def main() -> None:
         recorded_pose_path=Path("checkpoints/right_recorded_pose.json"),
     )
 
+    execution_horizon = args.execution_horizon or int(policy_cfg.n_action_steps)
+    logger.info("Policy n_action_steps=%d", int(policy_cfg.n_action_steps))
+    if args.RTC or args.rtc_debug:
+        _configure_policy_rtc(
+            policy_cfg=policy_cfg,
+            enabled=args.RTC,
+            execution_horizon=execution_horizon,
+            max_guidance_weight=args.rtc_max_guidance_weight,
+            prefix_attention_schedule=args.rtc_prefix_attention_schedule,
+            debug=args.rtc_debug,
+            debug_maxlen=args.rtc_debug_maxlen,
+        )
     policy_cfg, policy, preprocessor, postprocessor, device = _load_policy_bundle(
         policy_path=args.policy_path,
         device_override=args.policy_device,
@@ -1453,7 +1505,6 @@ def main() -> None:
     if args.joint_traj_dir is not None:
         joint_traj_recorder = JointTrajectoryRecorder(args.joint_traj_dir)
 
-    execution_horizon = args.execution_horizon or int(policy_cfg.n_action_steps)
     keyboard = None if args.no_keyboard else KeyboardListener()
     state = LoopState.RUNNING if keyboard is None else LoopState.STOPPED
     request_next_chunk = keyboard is None or not args.safe_mode
@@ -1515,6 +1566,18 @@ def main() -> None:
             latency_default_steps=args.rtc_latency_default_steps,
         )
         rtc_coordinator.start()
+        logger.info(
+            "RTC 运行参数：enabled=%s execution_horizon=%d s_min=%d max_guidance_weight=%.2f "
+            "schedule=%s latency_buffer_len=%d latency_default_steps=%d debug=%s",
+            args.RTC,
+            execution_horizon,
+            rtc_s_min,
+            args.rtc_max_guidance_weight,
+            args.rtc_prefix_attention_schedule,
+            args.rtc_latency_buffer_len,
+            args.rtc_latency_default_steps,
+            args.rtc_debug,
+        )
         coordinator_ready = False
         control_step_index = 0
 
@@ -1589,6 +1652,7 @@ def main() -> None:
                     time.sleep(0.02)
                     continue
                 coordinator_ready = True
+                logger.info("RTC bootstrap action chunk len=%d", len(rtc_coordinator._actions))
                 logger.info(
                     "RTC 初始动作块已就绪（耗时 %.4fs），已启动实时逐步控制。",
                     time.perf_counter() - bootstrap_start,
