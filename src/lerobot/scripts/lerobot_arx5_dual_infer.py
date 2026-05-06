@@ -1087,12 +1087,20 @@ def _dual_async_inference_worker(
             idx_before = ctl.idx
             prev_len = len(ctl.actions_cur)
             serial_at_predict = ctl.chunk_serial
+            a_prev_copy = [dict(action_row) for action_row in ctl.actions_cur[idx_before:]]
 
+        d_obs = max(ctl.rtc_delay_q) if ctl.rtc_delay_q else ctl.rtc_d_init
+        q_snapshot = list(ctl.rtc_delay_q)
         logger.info(
-            "双臂 async worker：即将预测下一段；合并后 chunk_serial 将变为 %d；s(idx_before)=%d",
+            "双臂 async worker：next_serial=%d s(idx_before)=%d rtc_d=%d len_A_prev=%d Q_len=%d Q=%s",
             serial_at_predict + 1,
             idx_before,
+            d_obs,
+            len(a_prev_copy),
+            len(q_snapshot),
+            q_snapshot,
         )
+        _predict_t0 = time.perf_counter()
         actions = _predict_action_chunk_full(
             robot_observation=obs_snapshot,
             dataset_features=dataset_features,
@@ -1103,7 +1111,11 @@ def _dual_async_inference_worker(
             task=task,
             robot_type="arx5_dual",
             use_amp=use_amp,
+            rtc_a_prev=a_prev_copy,
+            rtc_d=d_obs,
         )
+        predict_wall_s = time.perf_counter() - _predict_t0
+        logger.info("双臂 async worker：predict_wall_s=%.4f", predict_wall_s)
         if stop_event.is_set():
             continue
         if not actions:
@@ -1135,6 +1147,7 @@ def _dual_async_inference_worker(
             ctl.chunk_serial += 1
             ctl.actions_cur = actions
             ctl.idx = k
+            ctl.rtc_delay_q.append(k)
             tail_left = prev_len - idx_at_merge
             if tail_left > 0:
                 logger.info(
@@ -1620,6 +1633,18 @@ def main() -> None:
             "Incompatible with --acp-enable."
         ),
     )
+    parser.add_argument(
+        "--async-rtc-delay-buffer-b",
+        type=int,
+        default=8,
+        help="与 --async 联用：RTC 延迟队列 Q 长度上限 b；每项为一次合并后的重叠步数 k。",
+    )
+    parser.add_argument(
+        "--async-rtc-d-init",
+        type=int,
+        default=0,
+        help="与 --async 联用：Q 非空时 d=max(Q)，否则 d=d_init。",
+    )
     parser.add_argument("--protect-on-disconnect", action="store_true", default=True)
     parser.add_argument("--no-protect-on-disconnect", dest="protect_on_disconnect", action="store_false")
 
@@ -1636,6 +1661,8 @@ def main() -> None:
         parser.error("安全模式需要键盘控制。")
     if args.infer_async and args.acp_enable:
         parser.error("--async 与 --acp-enable（ACP/CFG）不能同时使用；异步 worker 无法在后台正确配对 CFG 两次前向。")
+    if args.infer_async and args.async_rtc_delay_buffer_b <= 0:
+        parser.error("--async-rtc-delay-buffer-b 必须为正数。")
     if args.acp_cfg_beta < 0:
         parser.error("--acp-cfg-beta 必须为非负数。")
 
@@ -1794,8 +1821,13 @@ def main() -> None:
             cond_policy_runtime_state, uncond_policy_runtime_state = None, None
 
         if args.infer_async:
-            infer_ctl = _AsyncInferCtl(execution_horizon)
+            infer_ctl = _AsyncInferCtl(
+                execution_horizon,
+                rtc_delay_buffer_b=args.async_rtc_delay_buffer_b,
+                rtc_d_init=args.async_rtc_d_init,
+            )
             bootstrap_obs = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+            _bootstrap_predict_t0 = time.perf_counter()
             bootstrap_act = _predict_action_chunk_full(
                 robot_observation=bootstrap_obs,
                 dataset_features=dataset_features,
@@ -1806,6 +1838,10 @@ def main() -> None:
                 task=args.task,
                 robot_type="arx5_dual",
                 use_amp=policy_cfg.use_amp,
+            )
+            logger.info(
+                "双臂 async bootstrap：predict_wall_s=%.4f",
+                time.perf_counter() - _bootstrap_predict_t0,
             )
             if len(bootstrap_act) < infer_ctl.s_min:
                 logger.error(
@@ -1956,6 +1992,7 @@ def main() -> None:
                             infer_worker_thr = None
                         infer_stop_evt.clear()
                         obs_rb = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+                        _r_bootstrap_predict_t0 = time.perf_counter()
                         acts_rb = _predict_action_chunk_full(
                             robot_observation=obs_rb,
                             dataset_features=dataset_features,
@@ -1966,6 +2003,10 @@ def main() -> None:
                             task=args.task,
                             robot_type="arx5_dual",
                             use_amp=policy_cfg.use_amp,
+                        )
+                        logger.info(
+                            "双臂 async [R] bootstrap：predict_wall_s=%.4f",
+                            time.perf_counter() - _r_bootstrap_predict_t0,
                         )
                         if len(acts_rb) < infer_ctl.s_min:
                             logger.error(
