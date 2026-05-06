@@ -16,6 +16,8 @@
 
 """Run dual-arm LeRobot Pi0.5 inference directly on two ARX5 arms."""
 
+from __future__ import annotations
+
 import argparse
 import dataclasses
 import datetime
@@ -49,12 +51,15 @@ from lerobot.scripts.lerobot_arx5_infer import (
     KeyboardListener,
     LoopState,
     TrainRawEpisodeRecorder,
+    _AsyncInferCtl,
+    _copy_observation_for_predict,
     _discover_next_round_index,
     _ensure_vr2robot_import,
     _list_realsense_cameras,
     _load_policy_bundle,
     _log_predicted_actions,
     _predict_action_chunk,
+    _predict_action_chunk_full,
 )
 from lerobot.scripts.recording_hil import (
     ACPInferenceConfig,
@@ -520,14 +525,14 @@ def _save_chunk_io(
     return round_dir
 
 
-def _log_keyboard_help(safe_mode: bool) -> None:
+def _log_keyboard_help(safe_mode: bool, infer_async: bool = False) -> None:
     base_message = (
         "键盘：[Space] 急停| [H] 回零 | [M] 前往记录位姿 | [V] VR 遥操作（VR 内按 [X] 退出） | "
         "[S] 开始录制 | [R] 执行推理 | [D] 结束录制 | [Q] 退出 | "
         "[O] open grippers (when stopped) | [B] teach | [N] record pose"
     )
     if safe_mode:
-        base_message += " | [I] 下一段 chunk"
+        base_message += " | [I] 下一步 action" if infer_async else " | [I] 下一段 chunk"
     logger.info(base_message)
 
 
@@ -543,6 +548,7 @@ def _run_keyboard_command(
     end_traj_recorder: EndEffectorTrajectoryRecorder | None = None,
     joint_traj_recorder: JointTrajectoryRecorder | None = None,
     joint_vel_recorder: JointVelocityRecorder | None = None,
+    infer_async: bool = False,
 ) -> tuple[LoopState, bool, bool, bool]:
     """Returns (state, request_next_chunk, running, vr_teleop_requested)."""
     if recorder is not None and recorder.handle_success_label_hotkey(key or ""):
@@ -681,7 +687,10 @@ def _run_keyboard_command(
             logger.info("已保存双臂位姿。")
             return LoopState.STOPPED, False, True, False
     elif state == LoopState.RUNNING and safe_mode and key == "i":
-        logger.info("安全模式：已请求下一段 chunk。")
+        logger.info(
+            "安全模式：已请求%s。",
+            "下一步 action" if infer_async else "下一段 chunk",
+        )
         return state, True, True, False
     return state, request_next_chunk, True, False
 
@@ -1044,6 +1053,126 @@ def _execute_dual_chunk(
     if recorder is not None:
         recorder.finish_active_segment()
     return state, request_next_chunk, running, global_step
+
+
+def _dual_async_inference_worker(
+    *,
+    ctl: _AsyncInferCtl,
+    stop_event: threading.Event,
+    inference_pause: threading.Event,
+    dataset_features: dict[str, dict[str, Any]],
+    policy,
+    preprocessor,
+    postprocessor,
+    device: torch.device,
+    task: str,
+    use_amp: bool,
+    record_dir: Path | None,
+    camera_names: list[str],
+    record_round_holder: list[int] | None,
+    record_round_lock: threading.Lock | None,
+    recording_segment_lock: threading.Lock | None,
+    raw_recorder: TrainRawEpisodeRecorder | None,
+) -> None:
+    while not stop_event.is_set():
+        if inference_pause.is_set():
+            time.sleep(0.02)
+            continue
+        with ctl.lock:
+            while ctl.idx < ctl.s_min and not stop_event.is_set():
+                ctl.cv.wait(timeout=0.05)
+            if stop_event.is_set():
+                break
+            obs_snapshot = _copy_observation_for_predict(ctl.obs_cur)
+            idx_before = ctl.idx
+            prev_len = len(ctl.actions_cur)
+            serial_at_predict = ctl.chunk_serial
+
+        logger.info(
+            "双臂 async worker：即将预测下一段；合并后 chunk_serial 将变为 %d；s(idx_before)=%d",
+            serial_at_predict + 1,
+            idx_before,
+        )
+        actions = _predict_action_chunk_full(
+            robot_observation=obs_snapshot,
+            dataset_features=dataset_features,
+            policy=policy,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            device=device,
+            task=task,
+            robot_type="arx5_dual",
+            use_amp=use_amp,
+        )
+        if stop_event.is_set():
+            continue
+        if not actions:
+            logger.warning("双臂 async worker：策略未返回动作，重试中。")
+            time.sleep(0.05)
+            continue
+
+        with ctl.lock:
+            if stop_event.is_set():
+                break
+            idx_at_merge = ctl.idx
+            k = idx_at_merge - idx_before
+            if k < 0:
+                ctl.async_rtc_fatal = (
+                    "双臂 RTC rebase：无效的 k=%d (idx_at_merge=%d idx_before=%d)" % (k, idx_at_merge, idx_before)
+                )
+                logger.error("%s", ctl.async_rtc_fatal)
+                stop_event.set()
+                break
+            if k >= len(actions):
+                ctl.async_rtc_fatal = (
+                    "双臂 RTC rebase fatal：重叠步数 k=%d ≥ len(新chunk)=%d "
+                    "(idx_before=%d idx_at_merge=%d)；推理过慢或 horizon 过短。"
+                    % (k, len(actions), idx_before, idx_at_merge)
+                )
+                logger.error("%s", ctl.async_rtc_fatal)
+                stop_event.set()
+                break
+            ctl.chunk_serial += 1
+            ctl.actions_cur = actions
+            ctl.idx = k
+            tail_left = prev_len - idx_at_merge
+            if tail_left > 0:
+                logger.info(
+                    "双臂 async：合并新 chunk；上一段末尾 %d 个未执行步已跳过。",
+                    tail_left,
+                )
+            ctl.cv.notify_all()
+
+        if raw_recorder is not None and raw_recorder.recording_active:
+            assert recording_segment_lock is not None
+            with recording_segment_lock:
+                raw_recorder.finish_active_segment()
+                raw_recorder.start_policy_segment()
+
+        left_g = [round(float(action[LEFT_STATE_KEYS[-1]]), 4) for action in actions]
+        right_g = [round(float(action[RIGHT_STATE_KEYS[-1]]), 4) for action in actions]
+        logger.info(
+            "双臂 async worker：完整 horizon %d 步。左手夹爪:%s 右手夹爪:%s",
+            len(actions),
+            left_g,
+            right_g,
+        )
+
+        if record_dir is not None and record_round_holder is not None:
+            assert record_round_lock is not None
+            with record_round_lock:
+                ri = record_round_holder[0]
+                record_round_holder[0] = ri + 1
+            joint_state = [float(obs_snapshot[k]) for k in STATE_KEYS]
+            round_dir = _save_chunk_io(
+                record_dir=record_dir,
+                round_index=ri,
+                observation=obs_snapshot,
+                state=joint_state,
+                actions=actions,
+                camera_names=camera_names,
+            )
+            logger.info("双臂 async：worker 已保存 round %d 至 %s", ri, round_dir)
 
 
 def _run_vr_teleop_session(
@@ -1482,7 +1611,15 @@ def main() -> None:
         default=None,
         help="If set, enable raw training recording controlled by keyboard: S starts, R resumes policy, D ends, 0/1/2 finalize failure/success/abandon.",
     )
-    # TODO: 讨论一下要不要修改
+    parser.add_argument(
+        "--async",
+        dest="infer_async",
+        action="store_true",
+        help=(
+            "Overlap GPU inference with control (full horizon buffer; worker when idx reaches s_min). "
+            "Incompatible with --acp-enable."
+        ),
+    )
     parser.add_argument("--protect-on-disconnect", action="store_true", default=True)
     parser.add_argument("--no-protect-on-disconnect", dest="protect_on_disconnect", action="store_false")
 
@@ -1497,6 +1634,8 @@ def main() -> None:
         parser.error("--execution-horizon 必须为正数。")
     if args.safe_mode and args.no_keyboard:
         parser.error("安全模式需要键盘控制。")
+    if args.infer_async and args.acp_enable:
+        parser.error("--async 与 --acp-enable（ACP/CFG）不能同时使用；异步 worker 无法在后台正确配对 CFG 两次前向。")
     if args.acp_cfg_beta < 0:
         parser.error("--acp-cfg-beta 必须为非负数。")
 
@@ -1596,6 +1735,14 @@ def main() -> None:
     camera_failure: Exception | None = None
     chunk_index = 0
     joint_vel_global_step = 0
+    infer_ctl: _AsyncInferCtl | None = None
+    infer_stop_evt: threading.Event | None = None
+    infer_pause_evt: threading.Event | None = None
+    infer_worker_thr: threading.Thread | None = None
+    infer_round_holder: list[int] | None = None
+    infer_round_lock: threading.Lock | None = None
+    infer_seg_roll_lock: threading.Lock | None = None
+    dual_async_worker_kwargs: dict[str, Any] | None = None
 
     try:
         logger.info("Connecting cameras.")
@@ -1617,7 +1764,7 @@ def main() -> None:
             time.sleep(2.0)
             left_arm.hold_position()
             right_arm.hold_position()
-            _log_keyboard_help(args.safe_mode)
+            _log_keyboard_help(args.safe_mode, infer_async=args.infer_async)
             if raw_recorder is not None:
                 logger.info(
                     "原始训练录制：按 [S] 开始录制窗口，再按 [R] 开始推理。按 [D] 结束录制。"
@@ -1626,7 +1773,10 @@ def main() -> None:
                     "若发生过 VR 接管，[0] 不可用，须选择 [1] 或 [2]。"
                 )
             if args.safe_mode:
-                logger.info("安全模式已启用。请按 [R] 恢复运行，每段 chunk 按 [I] 继续。")
+                logger.info(
+                    "安全模式已启用。请按 [R] 恢复运行，%s按 [I] 继续。",
+                    "每一步 " if args.infer_async else "每段 chunk ",
+                )
         else:
             logger.info("正在无键盘控制下持续运行双臂推理循环。")
 
@@ -1643,6 +1793,94 @@ def main() -> None:
         else:
             cond_policy_runtime_state, uncond_policy_runtime_state = None, None
 
+        if args.infer_async:
+            infer_ctl = _AsyncInferCtl(execution_horizon)
+            bootstrap_obs = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+            bootstrap_act = _predict_action_chunk_full(
+                robot_observation=bootstrap_obs,
+                dataset_features=dataset_features,
+                policy=policy,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                device=device,
+                task=args.task,
+                robot_type="arx5_dual",
+                use_amp=policy_cfg.use_amp,
+            )
+            if len(bootstrap_act) < infer_ctl.s_min:
+                logger.error(
+                    "双臂 async bootstrap：chunk 长度 %d < s_min (%d)；退出。",
+                    len(bootstrap_act),
+                    infer_ctl.s_min,
+                )
+                sys.exit(1)
+            infer_ctl.actions_cur = bootstrap_act
+            infer_ctl.idx = 0
+            infer_ctl.chunk_serial = 1
+            infer_ctl.obs_cur = bootstrap_obs
+            logger.info(
+                "双臂 async bootstrap：s(idx_at_predict_start)=0 chunk_serial=%d（加载后）",
+                infer_ctl.chunk_serial,
+            )
+            infer_stop_evt = threading.Event()
+            infer_pause_evt = threading.Event()
+            infer_seg_roll_lock = threading.Lock()
+            if state != LoopState.RUNNING:
+                infer_pause_evt.set()
+            if args.record_dir is not None:
+                infer_round_lock = threading.Lock()
+                infer_round_holder = [round_index]
+                with infer_round_lock:
+                    ri_boot = infer_round_holder[0]
+                    infer_round_holder[0] = ri_boot + 1
+                st_list = [float(bootstrap_obs[k]) for k in STATE_KEYS]
+                bs_dir = _save_chunk_io(
+                    record_dir=args.record_dir,
+                    round_index=ri_boot,
+                    observation=bootstrap_obs,
+                    state=st_list,
+                    actions=bootstrap_act,
+                    camera_names=camera_names,
+                )
+                logger.info("双臂 async：bootstrap chunk %d 已保存至 %s", ri_boot, bs_dir)
+            else:
+                infer_round_holder = None
+                infer_round_lock = None
+            left_bg = [round(float(a[LEFT_STATE_KEYS[-1]]), 4) for a in bootstrap_act]
+            right_bg = [round(float(a[RIGHT_STATE_KEYS[-1]]), 4) for a in bootstrap_act]
+            logger.info(
+                "双臂 async：bootstrap %d 步 horizon。左夹爪:%s 右夹爪:%s",
+                len(bootstrap_act),
+                left_bg,
+                right_bg,
+            )
+            _log_predicted_actions(bootstrap_act)
+            dual_async_worker_kwargs = {
+                "ctl": infer_ctl,
+                "stop_event": infer_stop_evt,
+                "inference_pause": infer_pause_evt,
+                "dataset_features": dataset_features,
+                "policy": policy,
+                "preprocessor": preprocessor,
+                "postprocessor": postprocessor,
+                "device": device,
+                "task": args.task,
+                "use_amp": policy_cfg.use_amp,
+                "record_dir": args.record_dir,
+                "camera_names": camera_names,
+                "record_round_holder": infer_round_holder,
+                "record_round_lock": infer_round_lock,
+                "recording_segment_lock": infer_seg_roll_lock,
+                "raw_recorder": raw_recorder,
+            }
+            infer_worker_thr = threading.Thread(
+                target=_dual_async_inference_worker,
+                kwargs=dual_async_worker_kwargs,
+                daemon=True,
+                name="dual-arx5-async-policy",
+            )
+            infer_worker_thr.start()
+
         while running:
             if keyboard is not None:
                 previous_state = state
@@ -1658,8 +1896,14 @@ def main() -> None:
                     end_traj_recorder=end_traj_recorder,
                     joint_traj_recorder=joint_traj_recorder,
                     joint_vel_recorder=joint_vel_recorder,
+                    infer_async=args.infer_async,
                 )
                 if vr_req:
+                    if args.infer_async and infer_stop_evt is not None:
+                        infer_stop_evt.set()
+                        if infer_worker_thr is not None:
+                            infer_worker_thr.join(timeout=120.0)
+                            infer_worker_thr = None
                     left_arm, right_arm = _run_vr_teleop_session(
                         left_arm=left_arm,
                         right_arm=right_arm,
@@ -1684,6 +1928,8 @@ def main() -> None:
                         cond_policy_runtime_state, uncond_policy_runtime_state = None, None
                     state = LoopState.STOPPED
                     request_next_chunk = False if args.safe_mode else True
+                    if args.infer_async and infer_pause_evt is not None:
+                        infer_pause_evt.set()
                     continue
                 if previous_state != LoopState.RUNNING and state == LoopState.RUNNING:
                     policy.reset()
@@ -1698,13 +1944,225 @@ def main() -> None:
                         )
                     else:
                         cond_policy_runtime_state, uncond_policy_runtime_state = None, None
+                    if (
+                        args.infer_async
+                        and infer_ctl is not None
+                        and infer_stop_evt is not None
+                        and dual_async_worker_kwargs is not None
+                    ):
+                        infer_stop_evt.set()
+                        if infer_worker_thr is not None:
+                            infer_worker_thr.join(timeout=120.0)
+                            infer_worker_thr = None
+                        infer_stop_evt.clear()
+                        obs_rb = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+                        acts_rb = _predict_action_chunk_full(
+                            robot_observation=obs_rb,
+                            dataset_features=dataset_features,
+                            policy=policy,
+                            preprocessor=preprocessor,
+                            postprocessor=postprocessor,
+                            device=device,
+                            task=args.task,
+                            robot_type="arx5_dual",
+                            use_amp=policy_cfg.use_amp,
+                        )
+                        if len(acts_rb) < infer_ctl.s_min:
+                            logger.error(
+                                "双臂 async [R] bootstrap：chunk %d < s_min %d，停止循环。",
+                                len(acts_rb),
+                                infer_ctl.s_min,
+                            )
+                            running = False
+                            continue
+                        with infer_ctl.lock:
+                            infer_ctl.actions_cur = acts_rb
+                            infer_ctl.idx = 0
+                            infer_ctl.chunk_serial = 1
+                            infer_ctl.obs_cur = obs_rb
+                            infer_ctl.cv.notify_all()
+                        infer_worker_thr = threading.Thread(
+                            target=_dual_async_inference_worker,
+                            kwargs=dual_async_worker_kwargs,
+                            daemon=True,
+                            name="dual-arx5-async-policy",
+                        )
+                        infer_worker_thr.start()
             if not running:
                 break
+
+            if args.infer_async and infer_pause_evt is not None:
+                if state != LoopState.RUNNING:
+                    infer_pause_evt.set()
+                    time.sleep(0.05)
+                    continue
+                infer_pause_evt.clear()
+
             if state != LoopState.RUNNING:
                 time.sleep(0.05)
                 continue
+
             if args.safe_mode and not request_next_chunk:
+                if args.infer_async and infer_pause_evt is not None:
+                    infer_pause_evt.set()
                 time.sleep(0.05)
+                continue
+
+            if args.infer_async and infer_pause_evt is not None:
+                infer_pause_evt.clear()
+
+            if args.infer_async:
+                assert infer_ctl is not None
+                if infer_ctl.async_rtc_fatal is not None:
+                    logger.error("双臂 async 停止：%s", infer_ctl.async_rtc_fatal)
+                    running = False
+                    break
+                try:
+                    observation = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+                except (DeviceNotConnectedError, TimeoutError, RuntimeError) as error:
+                    camera_failure = error
+                    _home_dual_arms_after_camera_failure(left_arm=left_arm, right_arm=right_arm, error=error)
+                    state = LoopState.STOPPED
+                    request_next_chunk = False
+                    running = False
+                    break
+
+                current_state = [float(observation[key]) for key in STATE_KEYS]
+
+                with infer_ctl.lock:
+                    infer_ctl.obs_cur = observation
+                    dead_limit = time.perf_counter() + 30.0
+                    while infer_ctl.idx >= len(infer_ctl.actions_cur):
+                        infer_ctl.cv.wait(timeout=0.15)
+                        if time.perf_counter() > dead_limit:
+                            logger.error("双臂 async：等待推理缓冲超时（worker 可能异常）。")
+                            running = False
+                            break
+                    if not running:
+                        continue
+                    chunk_ix = infer_ctl.chunk_serial
+                    idx_at_step = infer_ctl.idx
+                    action = dict(infer_ctl.actions_cur[idx_at_step])
+
+                step_start = time.perf_counter()
+
+                if keyboard is not None:
+                    ik = keyboard.get_key()
+                    inner_state, inner_chunk_req, inner_running, _vr2 = _run_keyboard_command(
+                        key=ik,
+                        left_arm=left_arm,
+                        right_arm=right_arm,
+                        state=state,
+                        safe_mode=args.safe_mode,
+                        request_next_chunk=request_next_chunk,
+                        recorder=raw_recorder,
+                        end_traj_recorder=end_traj_recorder,
+                        joint_traj_recorder=joint_traj_recorder,
+                        joint_vel_recorder=joint_vel_recorder,
+                        infer_async=args.infer_async,
+                    )
+                    state = inner_state
+                    running = inner_running
+                    request_next_chunk = inner_chunk_req
+                    if inner_state != LoopState.RUNNING or not inner_running:
+                        continue
+
+                action_pre_clip = dict(action)
+                if args.safe_mode:
+                    clipped_actions = _clip_safe_actions(
+                        [action],
+                        current_state=current_state,
+                        max_joint_step=args.max_joint_step,
+                    )
+                    if not clipped_actions:
+                        logger.warning("**********双臂 async：安全裁剪后无可用动作。**********")
+                        time.sleep(0.1)
+                        continue
+                    action = clipped_actions[0]
+                    clipped_here = any(
+                        abs(float(action_pre_clip[k]) - float(action[k])) > 1e-12 for k in STATE_KEYS
+                    )
+                else:
+                    clipped_here = False
+
+                if (
+                    raw_recorder is not None
+                    and raw_recorder.recording_active
+                    and not raw_recorder.is_segment_active()
+                ):
+                    assert infer_seg_roll_lock is not None
+                    with infer_seg_roll_lock:
+                        if not raw_recorder.is_segment_active():
+                            raw_recorder.start_policy_segment()
+
+                observation_for_step: dict[str, Any] | None = None
+                if raw_recorder is not None and raw_recorder.recording_active:
+                    observation_for_step = _build_dual_observation(
+                        left_arm=left_arm, right_arm=right_arm, cameras=cameras
+                    )
+
+                left_joint, right_joint = _split_dual_action(action)
+                logger.info(
+                    "双臂 async 步进：chunk_serial=%d index_in_chunk=%d",
+                    chunk_ix,
+                    idx_at_step,
+                )
+                left_thread = threading.Thread(target=left_arm.send_joint, args=(left_joint,))
+                right_thread = threading.Thread(target=right_arm.send_joint, args=(right_joint,))
+                left_thread.start()
+                right_thread.start()
+                left_thread.join()
+                right_thread.join()
+
+                if end_traj_recorder is not None:
+                    end_traj_recorder.record(step_index=idx_at_step, left_arm=left_arm, right_arm=right_arm)
+                if joint_traj_recorder is not None:
+                    joint_traj_recorder.record(
+                        step_index=idx_at_step,
+                        left_cmd=left_joint,
+                        right_cmd=right_joint,
+                        left_arm=left_arm,
+                        right_arm=right_arm,
+                    )
+                if joint_vel_recorder is not None:
+                    source = "policy_safe_clipped" if clipped_here else "policy"
+                    joint_vel_recorder.record(
+                        step_index=joint_vel_global_step,
+                        chunk_index=chunk_ix,
+                        step_in_chunk=idx_at_step,
+                        source=source,
+                        left_arm=left_arm,
+                        right_arm=right_arm,
+                        left_cmd=left_joint,
+                        right_cmd=right_joint,
+                    )
+                    joint_vel_global_step += 1
+
+                if (
+                    raw_recorder is not None
+                    and raw_recorder.recording_active
+                    and observation_for_step is not None
+                ):
+                    raw_recorder.record_policy_step(action_dict=action, observation=observation_for_step)
+
+                with infer_ctl.lock:
+                    infer_ctl.idx += 1
+                    infer_ctl.cv.notify_all()
+
+                step_elapsed = time.perf_counter() - step_start
+                if step_elapsed > args.duration:
+                    logger.warning(
+                        "控制步超时：step=%d elapsed=%.4fs > duration=%.4fs (overrun=%.4fs)",
+                        idx_at_step,
+                        step_elapsed,
+                        args.duration,
+                        step_elapsed - args.duration,
+                    )
+                precise_sleep(max(args.duration - step_elapsed, 0.0))
+
+                if args.safe_mode and state == LoopState.RUNNING:
+                    request_next_chunk = False
+                    logger.info("安全模式：请按 [I] 进行下一步 action。")
                 continue
 
             try:
@@ -1818,6 +2276,10 @@ def main() -> None:
             if args.safe_mode and state == LoopState.RUNNING:
                 logger.info("安全模式：请按 [I] 获取下一段 chunk。")
     finally:
+        if infer_stop_evt is not None:
+            infer_stop_evt.set()
+        if infer_worker_thr is not None:
+            infer_worker_thr.join(timeout=120.0)
         if raw_recorder is not None:
             try:
                 raw_recorder.finish_active_segment()

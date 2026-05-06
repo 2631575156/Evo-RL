@@ -16,6 +16,8 @@
 
 """Run LeRobot Pi0.5 inference directly on an ARX5 arm."""
 
+from __future__ import annotations
+
 import argparse
 import atexit
 import json
@@ -335,6 +337,55 @@ def _predict_action_chunk(
     action_names = dataset_features[ACTION]["names"]
     action_chunk = action_chunk.squeeze(0).to("cpu")
     horizon = min(execution_horizon, action_chunk.shape[0])
+    actions = []
+    for index in range(horizon):
+        row = action_chunk[index]
+        actions.append({name: float(row[offset]) for offset, name in enumerate(action_names)})
+    return actions
+
+
+def _copy_observation_for_predict(observation: dict[str, Any]) -> dict[str, Any]:
+    """Copy numpy image arrays so the worker can GPU-predict without racing the main-thread live obs."""
+    out: dict[str, Any] = {}
+    for key, value in observation.items():
+        if isinstance(value, np.ndarray):
+            out[key] = np.array(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _predict_action_chunk_full(
+    *,
+    robot_observation: dict[str, Any],
+    dataset_features: dict[str, dict[str, Any]],
+    policy,
+    preprocessor,
+    postprocessor,
+    device: torch.device,
+    task: str,
+    robot_type: str,
+    use_amp: bool,
+) -> list[dict[str, float]]:
+    """Full horizon from the chunk tensor (--async buffer uses this; `--execution-horizon` applies only as s_min)."""
+    observation_frame = build_dataset_frame(dataset_features, robot_observation, prefix=OBS_STR)
+    processed_observation = prepare_observation_for_inference(
+        dict(observation_frame),
+        device,
+        task=task,
+        robot_type=robot_type,
+    )
+    with (
+        torch.inference_mode(),
+        torch.autocast(device_type=device.type) if device.type == "cuda" and use_amp else nullcontext(),
+    ):
+        processed_observation = preprocessor(processed_observation)
+        action_chunk = policy.predict_action_chunk(processed_observation)
+        action_chunk = postprocessor(action_chunk)
+
+    action_names = dataset_features[ACTION]["names"]
+    action_chunk = action_chunk.squeeze(0).to("cpu")
+    horizon = int(action_chunk.shape[0])
     actions = []
     for index in range(horizon):
         row = action_chunk[index]
@@ -779,13 +830,13 @@ class TrainRawEpisodeRecorder:
         logger.info("Raw episode finalized: episode_success=%d.", success_value)
         return True
 
-def _log_keyboard_help(safe_mode: bool) -> None:
+def _log_keyboard_help(safe_mode: bool, infer_async: bool = False) -> None:
     base_message = (
         "Keyboard: [Space] stop | [H] home | [B] teach | [N] record pose | [M] goto pose | "
         "[V] VR teleop | [R] resume | [Q] quit"
     )
     if safe_mode:
-        base_message += " | [I] next chunk"
+        base_message += " | [I] next action" if infer_async else " | [I] next chunk"
     logger.info(base_message)
 
 
@@ -1057,6 +1108,7 @@ def _run_keyboard_command(
     safe_mode: bool,
     request_next_chunk: bool,
     recorder: TrainRawEpisodeRecorder | None = None,
+    infer_async: bool = False,
 ) -> tuple[LoopState, bool, bool, bool]:
     """Returns (state, request_next_chunk, running, vr_teleop_requested)."""
     running = True
@@ -1134,7 +1186,10 @@ def _run_keyboard_command(
             logger.info("Recorded pose saved to %s", recorded_pose_path)
             return LoopState.STOPPED, False, running, False
     elif state == LoopState.RUNNING and safe_mode and key == "i":
-        logger.info("SAFE MODE: next chunk requested.")
+        logger.info(
+            "SAFE MODE: next %s requested.",
+            "action" if infer_async else "chunk",
+        )
         return state, True, running, False
     return state, request_next_chunk, running, vr
 
@@ -1178,6 +1233,137 @@ def _execute_chunk(
     return state, request_next_chunk, running
 
 
+class _AsyncInferCtl:
+    def __init__(self, s_min: int) -> None:
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.s_min = s_min
+        self.actions_cur: list[dict[str, float]] = []
+        self.idx = 0
+        self.obs_cur: dict[str, Any] = {}
+        self.chunk_serial = 1
+        self.async_rtc_fatal: str | None = None
+
+
+def _async_inference_worker(
+    *,
+    ctl: _AsyncInferCtl,
+    stop_event: threading.Event,
+    inference_pause: threading.Event,
+    dataset_features: dict[str, dict[str, Any]],
+    policy,
+    preprocessor,
+    postprocessor,
+    device: torch.device,
+    task: str,
+    robot_type: str,
+    use_amp: bool,
+    record_dir: Path | None,
+    camera_names: list[str],
+    record_round_holder: list[int] | None,
+    record_round_lock: threading.Lock | None,
+    recording_segment_lock: threading.Lock | None,
+    raw_recorder: TrainRawEpisodeRecorder | None,
+) -> None:
+    while not stop_event.is_set():
+        if inference_pause.is_set():
+            time.sleep(0.02)
+            continue
+        with ctl.lock:
+            while ctl.idx < ctl.s_min and not stop_event.is_set():
+                ctl.cv.wait(timeout=0.05)
+            if stop_event.is_set():
+                break
+            obs_snapshot = _copy_observation_for_predict(ctl.obs_cur)
+            idx_before = ctl.idx
+            prev_len = len(ctl.actions_cur)
+            serial_at_predict = ctl.chunk_serial
+
+        logger.info(
+            "Async infer worker: predicting next chunk merge will bump serial -> %d; s(idx_before)=%d",
+            serial_at_predict + 1,
+            idx_before,
+        )
+        actions = _predict_action_chunk_full(
+            robot_observation=obs_snapshot,
+            dataset_features=dataset_features,
+            policy=policy,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            device=device,
+            task=task,
+            robot_type=robot_type,
+            use_amp=use_amp,
+        )
+        if stop_event.is_set():
+            continue
+        if not actions:
+            logger.warning("Async infer worker: policy returned no actions; retrying.")
+            time.sleep(0.05)
+            continue
+
+        with ctl.lock:
+            if stop_event.is_set():
+                break
+            idx_at_merge = ctl.idx
+            k = idx_at_merge - idx_before
+            if k < 0:
+                ctl.async_rtc_fatal = (
+                    f"RTC rebase: invalid k={k} (idx_at_merge={idx_at_merge} idx_before={idx_before})"
+                )
+                logger.error("%s", ctl.async_rtc_fatal)
+                stop_event.set()
+                break
+            if k >= len(actions):
+                ctl.async_rtc_fatal = (
+                    "RTC rebase fatal: overlap steps k=%d >= len(new_chunk)=%d "
+                    "(idx_before=%d idx_at_merge=%d). Inference too slow or horizon too short."
+                    % (k, len(actions), idx_before, idx_at_merge)
+                )
+                logger.error("%s", ctl.async_rtc_fatal)
+                stop_event.set()
+                break
+            ctl.chunk_serial += 1
+            ctl.actions_cur = actions
+            ctl.idx = k
+            tail_left = prev_len - idx_at_merge
+            if tail_left > 0:
+                logger.info(
+                    "Async infer: merged new chunk; skipped %d unconsumed steps at end of previous chunk.",
+                    tail_left,
+                )
+            ctl.cv.notify_all()
+
+        if raw_recorder is not None and raw_recorder.recording_active:
+            assert recording_segment_lock is not None
+            with recording_segment_lock:
+                raw_recorder.finish_active_segment()
+                raw_recorder.start_policy_segment()
+
+        grippers = [round(action[ARX5_REAL_STATE_KEYS[-1]], 4) for action in actions]
+        logger.info(
+            "Async infer worker: predicted %d actions (full horizon). Gripper values: %s",
+            len(actions),
+            grippers,
+        )
+
+        if record_dir is not None and record_round_holder is not None:
+            assert record_round_lock is not None
+            with record_round_lock:
+                ri = record_round_holder[0]
+                record_round_holder[0] = ri + 1
+            joint_state = [float(obs_snapshot[k]) for k in ARX5_REAL_STATE_KEYS]
+            round_dir = _save_chunk_io(
+                record_dir=record_dir,
+                round_index=ri,
+                observation=obs_snapshot,
+                current_joint_state=joint_state,
+                actions=actions,
+                camera_names=camera_names,
+            )
+            logger.info("Async infer: saved worker chunk round %d to %s", ri, round_dir)
+
+
 def _log_predicted_actions(actions: list[dict[str, float]]) -> None:
     for action_index, action in enumerate(actions):
         logger.debug("Action[%d]: %s", action_index, action)
@@ -1202,6 +1388,15 @@ def main() -> None:
     )
     parser.add_argument("--execution-horizon", type=int, default=None)
     parser.add_argument("--duration", type=float, default=0.1, help="Seconds per action step.")
+    parser.add_argument(
+        "--async",
+        dest="infer_async",
+        action="store_true",
+        help=(
+            "Overlap GPU inference with control: store full action chunks; worker runs when idx "
+            "reaches s_min from --execution-horizon (else policy n_action_steps)."
+        ),
+    )
 
     parser.add_argument("--can-port", type=str, default="can0")
     parser.add_argument("--arm-type", type=int, default=0, choices=[0, 1, 2])
@@ -1317,6 +1512,13 @@ def main() -> None:
     request_next_chunk = keyboard is None or not args.safe_mode
     round_index = _discover_next_round_index(args.record_dir) if args.record_dir is not None else 0
     running = True
+    infer_ctl: _AsyncInferCtl | None = None
+    infer_stop_evt: threading.Event | None = None
+    infer_pause_evt: threading.Event | None = None
+    infer_worker_thr: threading.Thread | None = None
+    infer_round_holder: list[int] | None = None
+    infer_round_lock: threading.Lock | None = None
+    infer_seg_roll_lock: threading.Lock | None = None
 
     try:
         logger.info("Connecting ARX5 runtime.")
@@ -1330,7 +1532,7 @@ def main() -> None:
             robot.go_home()
             time.sleep(2.0)
             robot.hold_position()
-            _log_keyboard_help(args.safe_mode)
+            _log_keyboard_help(args.safe_mode, infer_async=args.infer_async)
             if raw_recorder is not None:
                 logger.info(
                     "Raw training recording: press [R] to start/resume policy and record, press [D] to end recording. "
@@ -1338,13 +1540,104 @@ def main() -> None:
                     "If VR takeover happened, [0] is rejected and you must choose [1] or [2]."
                 )
             if args.safe_mode:
-                logger.info("SAFE MODE is armed. Press [R] to resume, then [I] for each chunk.")
+                logger.info(
+                    "SAFE MODE is armed. Press [R] to resume, then [I] for each %s.",
+                    "action" if args.infer_async else "chunk",
+                )
         else:
             logger.info("Starting continuous ARX5 inference loop without keyboard control.")
 
         policy.reset()
         preprocessor.reset()
         postprocessor.reset()
+
+        if args.infer_async:
+            infer_ctl = _AsyncInferCtl(execution_horizon)
+            bootstrap_obs = robot.get_observation()
+            bootstrap_act = _predict_action_chunk_full(
+                robot_observation=bootstrap_obs,
+                dataset_features=dataset_features,
+                policy=policy,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                device=device,
+                task=args.task,
+                robot_type=robot.robot_type,
+                use_amp=policy_cfg.use_amp,
+            )
+            if len(bootstrap_act) < infer_ctl.s_min:
+                logger.error(
+                    "Async infer bootstrap: chunk length %d < s_min (%d from --execution-horizon or "
+                    "policy n_action_steps); aborting.",
+                    len(bootstrap_act),
+                    infer_ctl.s_min,
+                )
+                sys.exit(1)
+            infer_ctl.actions_cur = bootstrap_act
+            infer_ctl.idx = 0
+            infer_ctl.obs_cur = bootstrap_obs
+            logger.info(
+                "Async infer bootstrap: s(idx_at_predict_start)=0 chunk_serial=%d (expected after load)",
+                infer_ctl.chunk_serial,
+            )
+            infer_stop_evt = threading.Event()
+            infer_pause_evt = threading.Event()
+            infer_seg_roll_lock = threading.Lock()
+            if state != LoopState.RUNNING:
+                infer_pause_evt.set()
+
+            if args.record_dir is not None:
+                infer_round_lock = threading.Lock()
+                infer_round_holder = [round_index]
+                with infer_round_lock:
+                    ri_boot = infer_round_holder[0]
+                    infer_round_holder[0] = ri_boot + 1
+                bs_dir = _save_chunk_io(
+                    record_dir=args.record_dir,
+                    round_index=ri_boot,
+                    observation=bootstrap_obs,
+                    current_joint_state=robot.get_joint_vector(),
+                    actions=bootstrap_act,
+                    camera_names=camera_names,
+                )
+                logger.info("Async infer: saved bootstrap chunk %d to %s", ri_boot, bs_dir)
+            else:
+                infer_round_holder = None
+                infer_round_lock = None
+
+            bg = [round(action[ARX5_REAL_STATE_KEYS[-1]], 4) for action in bootstrap_act]
+            logger.info(
+                "Async infer: bootstrap full chunk %d actions. Gripper values: %s",
+                len(bootstrap_act),
+                bg,
+            )
+            _log_predicted_actions(bootstrap_act)
+
+            infer_worker_thr = threading.Thread(
+                target=_async_inference_worker,
+                kwargs=dict(
+                    ctl=infer_ctl,
+                    stop_event=infer_stop_evt,
+                    inference_pause=infer_pause_evt,
+                    dataset_features=dataset_features,
+                    policy=policy,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    device=device,
+                    task=args.task,
+                    robot_type=robot.robot_type,
+                    use_amp=policy_cfg.use_amp,
+                    record_dir=args.record_dir,
+                    camera_names=camera_names,
+                    record_round_holder=infer_round_holder,
+                    record_round_lock=infer_round_lock,
+                    recording_segment_lock=infer_seg_roll_lock,
+                    raw_recorder=raw_recorder,
+                ),
+                daemon=True,
+                name="arx5-async-policy",
+            )
+            infer_worker_thr.start()
 
         while running:
             if keyboard is not None:
@@ -1357,8 +1650,14 @@ def main() -> None:
                     safe_mode=args.safe_mode,
                     request_next_chunk=request_next_chunk,
                     recorder=raw_recorder,
+                    infer_async=args.infer_async,
                 )
                 if vr_req:
+                    if args.infer_async and infer_stop_evt is not None:
+                        infer_stop_evt.set()
+                        if infer_worker_thr is not None:
+                            infer_worker_thr.join(timeout=120.0)
+                            infer_worker_thr = None
                     try:
                         _run_vr_teleop_session(
                             robot=robot, keyboard=keyboard, args=args, recorder=raw_recorder
@@ -1370,18 +1669,182 @@ def main() -> None:
                     postprocessor.reset()
                     state = LoopState.STOPPED
                     request_next_chunk = False if args.safe_mode else True
+                    if args.infer_async and infer_pause_evt is not None:
+                        infer_pause_evt.set()
                     continue
                 if previous_state != LoopState.RUNNING and state == LoopState.RUNNING:
                     policy.reset()
                     preprocessor.reset()
                     postprocessor.reset()
+                    if args.infer_async and infer_ctl is not None and infer_stop_evt is not None:
+                        infer_stop_evt.set()
+                        if infer_worker_thr is not None:
+                            infer_worker_thr.join(timeout=120.0)
+                            infer_worker_thr = None
+                        infer_stop_evt.clear()
+                        obs_rb = robot.get_observation()
+                        acts_rb = _predict_action_chunk_full(
+                            robot_observation=obs_rb,
+                            dataset_features=dataset_features,
+                            policy=policy,
+                            preprocessor=preprocessor,
+                            postprocessor=postprocessor,
+                            device=device,
+                            task=args.task,
+                            robot_type=robot.robot_type,
+                            use_amp=policy_cfg.use_amp,
+                        )
+                        if len(acts_rb) < infer_ctl.s_min:
+                            logger.error(
+                                "Async infer [R] bootstrap: chunk length %d < s_min %d; stopping loop.",
+                                len(acts_rb),
+                                infer_ctl.s_min,
+                            )
+                            running = False
+                            continue
+                        with infer_ctl.lock:
+                            infer_ctl.actions_cur = acts_rb
+                            infer_ctl.idx = 0
+                            infer_ctl.obs_cur = obs_rb
+                            infer_ctl.cv.notify_all()
+                        infer_worker_thr = threading.Thread(
+                            target=_async_inference_worker,
+                            kwargs=dict(
+                                ctl=infer_ctl,
+                                stop_event=infer_stop_evt,
+                                inference_pause=infer_pause_evt,
+                                dataset_features=dataset_features,
+                                policy=policy,
+                                preprocessor=preprocessor,
+                                postprocessor=postprocessor,
+                                device=device,
+                                task=args.task,
+                                robot_type=robot.robot_type,
+                                use_amp=policy_cfg.use_amp,
+                                record_dir=args.record_dir,
+                                camera_names=camera_names,
+                                record_round_holder=infer_round_holder,
+                                record_round_lock=infer_round_lock,
+                                recording_segment_lock=infer_seg_roll_lock,
+                                raw_recorder=raw_recorder,
+                            ),
+                            daemon=True,
+                            name="arx5-async-policy",
+                        )
+                        infer_worker_thr.start()
             if not running:
                 break
+
+            if args.infer_async and infer_pause_evt is not None:
+                if state != LoopState.RUNNING:
+                    infer_pause_evt.set()
+                    time.sleep(0.05)
+                    continue
+                infer_pause_evt.clear()
+
             if state != LoopState.RUNNING:
                 time.sleep(0.05)
                 continue
+
             if args.safe_mode and not request_next_chunk:
+                if args.infer_async and infer_pause_evt is not None:
+                    infer_pause_evt.set()
                 time.sleep(0.05)
+                continue
+
+            if args.infer_async and infer_pause_evt is not None:
+                infer_pause_evt.clear()
+
+            if args.infer_async:
+                assert infer_ctl is not None
+                if infer_ctl.async_rtc_fatal is not None:
+                    logger.error("Async infer stopping: %s", infer_ctl.async_rtc_fatal)
+                    running = False
+                    break
+                observation = robot.get_observation()
+                current_pose = [observation[key] for key in ARX5_REAL_STATE_KEYS]
+                action: dict[str, float]
+                with infer_ctl.lock:
+                    infer_ctl.obs_cur = observation
+                    dead_limit = time.perf_counter() + 30.0
+                    while infer_ctl.idx >= len(infer_ctl.actions_cur):
+                        infer_ctl.cv.wait(timeout=0.15)
+                        if time.perf_counter() > dead_limit:
+                            logger.error(
+                                "Async infer: stalled waiting for inference buffer (worker may be dead)."
+                            )
+                            running = False
+                            break
+                    if not running:
+                        continue
+                    step_chunk_serial = infer_ctl.chunk_serial
+                    policy_idx = infer_ctl.idx
+                    action = dict(infer_ctl.actions_cur[infer_ctl.idx])
+
+                step_start = time.perf_counter()
+                if keyboard is not None:
+                    ik = keyboard.get_key()
+                    inner_state, inner_chunk_req, inner_running, _vr2 = _run_keyboard_command(
+                        key=ik,
+                        robot=robot,
+                        state=state,
+                        safe_mode=args.safe_mode,
+                        request_next_chunk=request_next_chunk,
+                        recorder=raw_recorder,
+                        infer_async=args.infer_async,
+                    )
+                    state = inner_state
+                    running = inner_running
+                    request_next_chunk = inner_chunk_req
+                    if inner_state != LoopState.RUNNING or not inner_running:
+                        continue
+
+                if args.safe_mode:
+                    clipped = _clip_safe_actions(
+                        [action], current_pose=current_pose, max_joint_step=args.max_joint_step
+                    )
+                    if not clipped:
+                        logger.warning("Async infer: SAFE clip produced empty action.")
+                        time.sleep(0.1)
+                        continue
+                    action = clipped[0]
+
+                if (
+                    raw_recorder is not None
+                    and raw_recorder.recording_active
+                    and not raw_recorder.is_segment_active()
+                ):
+                    assert infer_seg_roll_lock is not None
+                    with infer_seg_roll_lock:
+                        if not raw_recorder.is_segment_active():
+                            raw_recorder.start_policy_segment()
+
+                observation_for_step: dict[str, Any] | None = None
+                if raw_recorder is not None and raw_recorder.recording_active:
+                    observation_for_step = robot.get_observation()
+
+                logger.info(
+                    "Async infer step: chunk_serial=%d index_in_chunk=%d",
+                    step_chunk_serial,
+                    policy_idx,
+                )
+                robot.send_action(action)
+                if (
+                    raw_recorder is not None
+                    and raw_recorder.recording_active
+                    and observation_for_step is not None
+                ):
+                    raw_recorder.record_policy_step(action_dict=action, observation=observation_for_step)
+
+                with infer_ctl.lock:
+                    infer_ctl.idx += 1
+                    infer_ctl.cv.notify_all()
+
+                precise_sleep(max(args.duration - (time.perf_counter() - step_start), 0.0))
+
+                if args.safe_mode and state == LoopState.RUNNING:
+                    request_next_chunk = False
+                    logger.info("SAFE MODE: press [I] for the next action.")
                 continue
 
             observation = robot.get_observation()
@@ -1440,6 +1903,10 @@ def main() -> None:
             if args.safe_mode and state == LoopState.RUNNING:
                 logger.info("SAFE MODE: press [I] for the next chunk.")
     finally:
+        if infer_stop_evt is not None:
+            infer_stop_evt.set()
+        if infer_worker_thr is not None:
+            infer_worker_thr.join(timeout=120.0)
         if raw_recorder is not None:
             # Best-effort flush; episode success label may still be missing if you exit before pressing [D].
             try:
