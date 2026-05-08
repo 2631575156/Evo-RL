@@ -44,8 +44,11 @@ from PIL import Image
 from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
 from lerobot.cameras.realsense.camera_realsense import RealSenseCamera
 from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
+from lerobot.configs.types import RTCAttentionSchedule
 from lerobot.datasets.utils import build_dataset_frame, combine_feature_dicts, hw_to_dataset_features
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.robots.arx5_follower import ARX5_REAL_STATE_KEYS, ARX5Follower, ARX5FollowerConfig
 from lerobot.robots.arx5_follower.arx5_runtime import Arx5Runtime, SharedARXX5Interface
@@ -307,6 +310,101 @@ def _build_dataset_features(robot: ARX5Follower) -> dict[str, dict[str, Any]]:
     )
 
 
+def apply_pi05_rtc_for_inference(
+    policy: PI05Policy,
+    *,
+    max_guidance_weight: float | None,
+    rtc_debug: bool,
+) -> None:
+    weight = float(max_guidance_weight if max_guidance_weight is not None else 10.0)
+    cfg = RTCConfig(
+        enabled=True,
+        prefix_attention_schedule=RTCAttentionSchedule.EXP,
+        max_guidance_weight=weight,
+        execution_horizon=10,
+        debug=bool(rtc_debug),
+        debug_maxlen=100,
+    )
+    policy.config.rtc_config = cfg
+    policy.init_rtc_processor()
+
+
+def _clamp_d_used_for_chunk(d_candidate: int, time_steps: int) -> tuple[int, bool]:
+    if time_steps <= 0:
+        return d_candidate, False
+    max_delay = time_steps - 1
+    if d_candidate > max_delay:
+        return max_delay, True
+    return d_candidate, False
+
+
+def _execution_horizon_kwarg(*, horizon: int, s_steps: int, d_used: int) -> int:
+    raw_end = int(horizon) - int(s_steps)
+    end_kw = max(int(d_used), min(raw_end, horizon))
+    return int(max(0, min(end_kw, horizon)))
+
+
+def _predict_pi05_action_chunk_rtc(
+    *,
+    robot_observation: dict[str, Any],
+    dataset_features: dict[str, dict[str, Any]],
+    policy: PI05Policy,
+    preprocessor,
+    postprocessor,
+    device: torch.device,
+    task: str,
+    robot_type: str,
+    use_amp: bool,
+    inference_delay: int,
+    prev_chunk_left_over: torch.Tensor | None,
+    execution_horizon: int,
+) -> torch.Tensor:
+    observation_frame = build_dataset_frame(dataset_features, robot_observation, prefix=OBS_STR)
+    processed_observation = prepare_observation_for_inference(
+        dict(observation_frame),
+        device,
+        task=task,
+        robot_type=robot_type,
+    )
+    with (
+        torch.no_grad(),
+        torch.autocast(device_type=device.type) if device.type == "cuda" and use_amp else nullcontext(),
+    ):
+        processed_observation = preprocessor(processed_observation)
+        action_chunk_raw = policy.predict_action_chunk(
+            processed_observation,
+            inference_delay=inference_delay,
+            prev_chunk_left_over=prev_chunk_left_over,
+            execution_horizon=execution_horizon,
+        )
+        return postprocessor(action_chunk_raw)
+
+
+def _actions_dict_slice_to_prev_tensor(
+    slice_: list[dict[str, float]],
+    dataset_features: dict[str, dict[str, Any]],
+) -> torch.Tensor | None:
+    if len(slice_) == 0:
+        return None
+    action_names = dataset_features[ACTION]["names"]
+    rows = [[float(action_row[name]) for name in action_names] for action_row in slice_]
+    return torch.tensor(rows, dtype=torch.float32).unsqueeze(0)
+
+
+def _chunk_tensor_to_action_dict_list(
+    chunk: torch.Tensor,
+    dataset_features: dict[str, dict[str, Any]],
+) -> list[dict[str, float]]:
+    action_names = dataset_features[ACTION]["names"]
+    action_chunk = chunk.squeeze(0).to("cpu")
+    horizon = int(action_chunk.shape[0])
+    actions: list[dict[str, float]] = []
+    for index in range(horizon):
+        row = action_chunk[index]
+        actions.append({name: float(row[offset]) for offset, name in enumerate(action_names)})
+    return actions
+
+
 def _predict_action_chunk(
     *,
     robot_observation: dict[str, Any],
@@ -354,47 +452,6 @@ def _copy_observation_for_predict(observation: dict[str, Any]) -> dict[str, Any]
         else:
             out[key] = value
     return out
-
-
-def _predict_action_chunk_full(
-    *,
-    robot_observation: dict[str, Any],
-    dataset_features: dict[str, dict[str, Any]],
-    policy,
-    preprocessor,
-    postprocessor,
-    device: torch.device,
-    task: str,
-    robot_type: str,
-    use_amp: bool,
-    rtc_a_prev: list[dict[str, float]] | None = None,
-    rtc_d: int | None = None,
-) -> list[dict[str, float]]:
-    """Full horizon from the chunk tensor (--async buffer uses this; `--execution-horizon` applies only as s_min)."""
-    _ = (rtc_a_prev, rtc_d)
-    observation_frame = build_dataset_frame(dataset_features, robot_observation, prefix=OBS_STR)
-    processed_observation = prepare_observation_for_inference(
-        dict(observation_frame),
-        device,
-        task=task,
-        robot_type=robot_type,
-    )
-    with (
-        torch.inference_mode(),
-        torch.autocast(device_type=device.type) if device.type == "cuda" and use_amp else nullcontext(),
-    ):
-        processed_observation = preprocessor(processed_observation)
-        action_chunk = policy.predict_action_chunk(processed_observation)
-        action_chunk = postprocessor(action_chunk)
-
-    action_names = dataset_features[ACTION]["names"]
-    action_chunk = action_chunk.squeeze(0).to("cpu")
-    horizon = int(action_chunk.shape[0])
-    actions = []
-    for index in range(horizon):
-        row = action_chunk[index]
-        actions.append({name: float(row[offset]) for offset, name in enumerate(action_names)})
-    return actions
 
 
 def _clip_safe_actions(
@@ -1257,13 +1314,15 @@ def _async_inference_worker(
     stop_event: threading.Event,
     inference_pause: threading.Event,
     dataset_features: dict[str, dict[str, Any]],
-    policy,
+    policy: PI05Policy,
     preprocessor,
     postprocessor,
     device: torch.device,
     task: str,
     robot_type: str,
     use_amp: bool,
+    policy_chunk_size: int,
+    async_rtc_delay_min: int,
     record_dir: Path | None,
     camera_names: list[str],
     record_round_holder: list[int] | None,
@@ -1286,19 +1345,35 @@ def _async_inference_worker(
             serial_at_predict = ctl.chunk_serial
             a_prev_copy = [dict(action_row) for action_row in ctl.actions_cur[idx_before:]]
 
-        d_obs = max(ctl.rtc_delay_q) if ctl.rtc_delay_q else ctl.rtc_d_init
+        hist_max = max(ctl.rtc_delay_q) if ctl.rtc_delay_q else 0
+        d_obs = max(hist_max, ctl.rtc_d_init)
+        d_raw = max(int(async_rtc_delay_min), int(d_obs))
+        horizon = int(policy_chunk_size)
+        d_used, clamped_d = _clamp_d_used_for_chunk(d_raw, horizon)
+        if clamped_d:
+            logger.warning(
+                "RTC: clamped inference_delay from %d to %d (chunk_len=%d) to keep merge non-empty.",
+                d_raw,
+                d_used,
+                horizon,
+            )
+        exec_hor_kw = _execution_horizon_kwarg(horizon=horizon, s_steps=idx_before, d_used=d_used)
+        prev_arg = _actions_dict_slice_to_prev_tensor(a_prev_copy, dataset_features)
+        if prev_arg is not None:
+            prev_arg = prev_arg.to(device=device, dtype=torch.float32)
         q_snapshot = list(ctl.rtc_delay_q)
         logger.info(
-            "Async infer worker: next_serial=%d s(idx_before)=%d rtc_d=%d len_A_prev=%d Q_len=%d Q=%s",
+            "Async infer worker: next_serial=%d s(idx_before)=%d d_used=%d exec_hor_kw=%d len_A_prev=%d Q_len=%d Q=%s",
             serial_at_predict + 1,
             idx_before,
-            d_obs,
+            d_used,
+            exec_hor_kw,
             len(a_prev_copy),
             len(q_snapshot),
             q_snapshot,
         )
         _predict_t0 = time.perf_counter()
-        actions = _predict_action_chunk_full(
+        chunk_t = _predict_pi05_action_chunk_rtc(
             robot_observation=obs_snapshot,
             dataset_features=dataset_features,
             policy=policy,
@@ -1308,9 +1383,11 @@ def _async_inference_worker(
             task=task,
             robot_type=robot_type,
             use_amp=use_amp,
-            rtc_a_prev=a_prev_copy,
-            rtc_d=d_obs,
+            inference_delay=int(d_used),
+            prev_chunk_left_over=prev_arg,
+            execution_horizon=int(exec_hor_kw),
         )
+        actions = _chunk_tensor_to_action_dict_list(chunk_t, dataset_features)
         predict_wall_s = time.perf_counter() - _predict_t0
         logger.info("Async infer worker: predict_wall_s=%.4f", predict_wall_s)
         if stop_event.is_set():
@@ -1426,7 +1503,24 @@ def main() -> None:
         "--async-rtc-d-init",
         type=int,
         default=0,
-        help="With --async: conservative delay d = max(Q) when Q is non-empty, else d_init.",
+        help="With --async: delay floor when Q is empty: d_obs = max(max(Q) or 0, d_init).",
+    )
+    parser.add_argument(
+        "--async-rtc-max-guidance-weight",
+        type=float,
+        default=10.0,
+        help="With --async: RTCConfig.max_guidance_weight for PI05 guided denoise.",
+    )
+    parser.add_argument(
+        "--async-rtc-inference-delay-min",
+        type=int,
+        default=0,
+        help="With --async: lower bound on inference_delay: d_used = max(this, d_obs).",
+    )
+    parser.add_argument(
+        "--async-rtc-debug",
+        action="store_true",
+        help="With --async: enable verbose RTC processor debug traces.",
     )
 
     parser.add_argument("--can-port", type=str, default="can0")
@@ -1495,6 +1589,10 @@ def main() -> None:
         parser.error("--execution-horizon must be positive.")
     if args.infer_async and args.async_rtc_delay_buffer_b <= 0:
         parser.error("--async-rtc-delay-buffer-b must be positive.")
+    if args.infer_async and args.async_rtc_inference_delay_min < 0:
+        parser.error("--async-rtc-inference-delay-min must be non-negative.")
+    if args.infer_async and args.async_rtc_max_guidance_weight < 0:
+        parser.error("--async-rtc-max-guidance-weight must be non-negative.")
 
     logger.info("Loading policy config from %s", args.policy_path)
     policy_cfg = PreTrainedConfig.from_pretrained(args.policy_path)
@@ -1528,6 +1626,15 @@ def main() -> None:
         stats_path=args.stats_path,
         policy_cfg=policy_cfg,
     )
+    if args.infer_async:
+        if not isinstance(policy, PI05Policy):
+            parser.error("--async requires a PI05 (pi05) policy checkpoint.")
+        apply_pi05_rtc_for_inference(
+            policy,
+            max_guidance_weight=float(args.async_rtc_max_guidance_weight),
+            rtc_debug=bool(args.async_rtc_debug),
+        )
+
     dataset_features = _build_dataset_features(robot)
     camera_names = list(robot.cameras)
     raw_recorder: TrainRawEpisodeRecorder | None = None
@@ -1592,16 +1699,24 @@ def main() -> None:
             )
             bootstrap_obs = robot.get_observation()
             _bootstrap_predict_t0 = time.perf_counter()
-            bootstrap_act = _predict_action_chunk_full(
-                robot_observation=bootstrap_obs,
-                dataset_features=dataset_features,
-                policy=policy,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                device=device,
-                task=args.task,
-                robot_type=robot.robot_type,
-                use_amp=policy_cfg.use_amp,
+            _H_rtc = int(policy_cfg.chunk_size)
+            _bootstrap_eh = _execution_horizon_kwarg(horizon=_H_rtc, s_steps=0, d_used=0)
+            bootstrap_act = _chunk_tensor_to_action_dict_list(
+                _predict_pi05_action_chunk_rtc(
+                    robot_observation=bootstrap_obs,
+                    dataset_features=dataset_features,
+                    policy=policy,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    device=device,
+                    task=args.task,
+                    robot_type=robot.robot_type,
+                    use_amp=policy_cfg.use_amp,
+                    inference_delay=0,
+                    prev_chunk_left_over=None,
+                    execution_horizon=_bootstrap_eh,
+                ),
+                dataset_features,
             )
             logger.info(
                 "Async infer bootstrap: predict_wall_s=%.4f",
@@ -1669,6 +1784,8 @@ def main() -> None:
                     task=args.task,
                     robot_type=robot.robot_type,
                     use_amp=policy_cfg.use_amp,
+                    policy_chunk_size=int(policy_cfg.chunk_size),
+                    async_rtc_delay_min=int(args.async_rtc_inference_delay_min),
                     record_dir=args.record_dir,
                     camera_names=camera_names,
                     record_round_holder=infer_round_holder,
@@ -1726,16 +1843,24 @@ def main() -> None:
                         infer_stop_evt.clear()
                         obs_rb = robot.get_observation()
                         _r_bootstrap_predict_t0 = time.perf_counter()
-                        acts_rb = _predict_action_chunk_full(
-                            robot_observation=obs_rb,
-                            dataset_features=dataset_features,
-                            policy=policy,
-                            preprocessor=preprocessor,
-                            postprocessor=postprocessor,
-                            device=device,
-                            task=args.task,
-                            robot_type=robot.robot_type,
-                            use_amp=policy_cfg.use_amp,
+                        _H_rb = int(policy_cfg.chunk_size)
+                        _rb_eh = _execution_horizon_kwarg(horizon=_H_rb, s_steps=0, d_used=0)
+                        acts_rb = _chunk_tensor_to_action_dict_list(
+                            _predict_pi05_action_chunk_rtc(
+                                robot_observation=obs_rb,
+                                dataset_features=dataset_features,
+                                policy=policy,
+                                preprocessor=preprocessor,
+                                postprocessor=postprocessor,
+                                device=device,
+                                task=args.task,
+                                robot_type=robot.robot_type,
+                                use_amp=policy_cfg.use_amp,
+                                inference_delay=0,
+                                prev_chunk_left_over=None,
+                                execution_horizon=_rb_eh,
+                            ),
+                            dataset_features,
                         )
                         logger.info(
                             "Async infer [R] bootstrap: predict_wall_s=%.4f",
@@ -1768,6 +1893,8 @@ def main() -> None:
                                 task=args.task,
                                 robot_type=robot.robot_type,
                                 use_amp=policy_cfg.use_amp,
+                                policy_chunk_size=int(policy_cfg.chunk_size),
+                                async_rtc_delay_min=int(args.async_rtc_inference_delay_min),
                                 record_dir=args.record_dir,
                                 camera_names=camera_names,
                                 record_round_holder=infer_round_holder,

@@ -25,7 +25,7 @@ python -u -m lerobot.scripts.lerobot_arx5_dual_infer   \
 --raw-train-record-dir /home/user/workspace/datasets/RL/raw_socks1400_v3_auto_test \
 --async \
 --async-rtc-d-init 4 \
---use-stub \
+--async-rtc-max-guidance-weight 2 \
 2>&1 | grep -v "ARX方舟无限"
 # `--async` 支持与单臂类似的异步缓冲（不可与 `--acp-enable` 同时使用）
 ## --joint-traj-dir traj/joint_traj/ 

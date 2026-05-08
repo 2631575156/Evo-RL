@@ -45,6 +45,7 @@ from lerobot.robots.arx5_follower.arx5_client import ARX5ArmClient
 from lerobot.robots.arx5_follower.config_arx5_follower import ARX5FollowerConfigBase
 from lerobot.robots.arx5_follower.arx5_runtime import Arx5Runtime, SharedARXX5Interface
 from lerobot.datasets.utils import build_dataset_frame
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 from lerobot.policies.utils import prepare_observation_for_inference
 from lerobot.rl.acp_tags import build_acp_tagged_task
 from lerobot.scripts.lerobot_arx5_infer import (
@@ -52,14 +53,19 @@ from lerobot.scripts.lerobot_arx5_infer import (
     LoopState,
     TrainRawEpisodeRecorder,
     _AsyncInferCtl,
+    _actions_dict_slice_to_prev_tensor,
+    _chunk_tensor_to_action_dict_list,
+    _clamp_d_used_for_chunk,
     _copy_observation_for_predict,
     _discover_next_round_index,
     _ensure_vr2robot_import,
+    _execution_horizon_kwarg,
     _list_realsense_cameras,
     _load_policy_bundle,
     _log_predicted_actions,
     _predict_action_chunk,
-    _predict_action_chunk_full,
+    _predict_pi05_action_chunk_rtc,
+    apply_pi05_rtc_for_inference,
 )
 from lerobot.scripts.recording_hil import (
     ACPInferenceConfig,
@@ -435,6 +441,11 @@ def _build_dual_observation(
     for name, camera in cameras.items():
         observation[name] = camera.async_read()
     return observation
+
+
+def _state_cmd14_from_observation(observation: dict[str, Any]) -> list[float]:
+    """14-dim joint state in STATE_KEYS order with same rounding as async-step cmd14."""
+    return [round(float(observation[k]), 4) for k in STATE_KEYS]
 
 
 def _serialize_dual_arm_targets(
@@ -1061,12 +1072,15 @@ def _dual_async_inference_worker(
     stop_event: threading.Event,
     inference_pause: threading.Event,
     dataset_features: dict[str, dict[str, Any]],
-    policy,
+    policy: PI05Policy,
     preprocessor,
     postprocessor,
     device: torch.device,
     task: str,
+    robot_type: str,
     use_amp: bool,
+    policy_chunk_size: int,
+    async_rtc_delay_min: int,
     record_dir: Path | None,
     camera_names: list[str],
     record_round_holder: list[int] | None,
@@ -1089,19 +1103,35 @@ def _dual_async_inference_worker(
             serial_at_predict = ctl.chunk_serial
             a_prev_copy = [dict(action_row) for action_row in ctl.actions_cur[idx_before:]]
 
-        d_obs = max(ctl.rtc_delay_q) if ctl.rtc_delay_q else ctl.rtc_d_init
+        hist_max = max(ctl.rtc_delay_q) if ctl.rtc_delay_q else 0
+        d_obs = max(hist_max, ctl.rtc_d_init)
+        d_raw = max(int(async_rtc_delay_min), int(d_obs))
+        horizon = int(policy_chunk_size)
+        d_used, clamped_d = _clamp_d_used_for_chunk(d_raw, horizon)
+        if clamped_d:
+            logger.warning(
+                "RTC: clamped inference_delay from %d to %d (chunk_len=%d) to keep merge non-empty.",
+                d_raw,
+                d_used,
+                horizon,
+            )
+        exec_hor_kw = _execution_horizon_kwarg(horizon=horizon, s_steps=idx_before, d_used=d_used)
+        prev_arg = _actions_dict_slice_to_prev_tensor(a_prev_copy, dataset_features)
+        if prev_arg is not None:
+            prev_arg = prev_arg.to(device=device, dtype=torch.float32)
         q_snapshot = list(ctl.rtc_delay_q)
         logger.info(
-            "双臂 async worker：next_serial=%d s(idx_before)=%d rtc_d=%d len_A_prev=%d Q_len=%d Q=%s",
+            "双臂 async worker：next_serial=%d s(idx_before)=%d d_used=%d exec_hor_kw=%d len_A_prev=%d Q_len=%d Q=%s",
             serial_at_predict + 1,
             idx_before,
-            d_obs,
+            d_used,
+            exec_hor_kw,
             len(a_prev_copy),
             len(q_snapshot),
             q_snapshot,
         )
         _predict_t0 = time.perf_counter()
-        actions = _predict_action_chunk_full(
+        chunk_t = _predict_pi05_action_chunk_rtc(
             robot_observation=obs_snapshot,
             dataset_features=dataset_features,
             policy=policy,
@@ -1109,11 +1139,13 @@ def _dual_async_inference_worker(
             postprocessor=postprocessor,
             device=device,
             task=task,
-            robot_type="arx5_dual",
+            robot_type=robot_type,
             use_amp=use_amp,
-            rtc_a_prev=a_prev_copy,
-            rtc_d=d_obs,
+            inference_delay=int(d_used),
+            prev_chunk_left_over=prev_arg,
+            execution_horizon=int(exec_hor_kw),
         )
+        actions = _chunk_tensor_to_action_dict_list(chunk_t, dataset_features)
         predict_wall_s = time.perf_counter() - _predict_t0
         logger.info("双臂 async worker：predict_wall_s=%.4f", predict_wall_s)
         if stop_event.is_set():
@@ -1162,13 +1194,13 @@ def _dual_async_inference_worker(
                 raw_recorder.finish_active_segment()
                 raw_recorder.start_policy_segment()
 
-        left_g = [round(float(action[LEFT_STATE_KEYS[-1]]), 4) for action in actions]
-        right_g = [round(float(action[RIGHT_STATE_KEYS[-1]]), 4) for action in actions]
+        left_j1 = [round(float(action[LEFT_STATE_KEYS[0]]), 4) for action in actions]
+        right_j1 = [round(float(action[RIGHT_STATE_KEYS[0]]), 4) for action in actions]
         logger.info(
-            "双臂 async worker：完整 horizon %d 步。左手夹爪:%s 右手夹爪:%s",
+            "双臂 async worker：完整 horizon %d 步。左手第一关节:%s 右手第一关节:%s",
             len(actions),
-            left_g,
-            right_g,
+            left_j1,
+            right_j1,
         )
 
         if record_dir is not None and record_round_holder is not None:
@@ -1643,7 +1675,24 @@ def main() -> None:
         "--async-rtc-d-init",
         type=int,
         default=0,
-        help="与 --async 联用：Q 非空时 d=max(Q)，否则 d=d_init。",
+        help="与 --async 联用：Q 为空时延迟下限，d_obs = max(max(Q) or 0, d_init)。",
+    )
+    parser.add_argument(
+        "--async-rtc-max-guidance-weight",
+        type=float,
+        default=10.0,
+        help="与 --async 联用：PI05 RTC guided denoise 的 max_guidance_weight。",
+    )
+    parser.add_argument(
+        "--async-rtc-inference-delay-min",
+        type=int,
+        default=0,
+        help="与 --async 联用：inference_delay 下界：d_used = max(本参数, d_obs)。",
+    )
+    parser.add_argument(
+        "--async-rtc-debug",
+        action="store_true",
+        help="与 --async 联用：打开 RTC processor 调试输出。",
     )
     parser.add_argument("--protect-on-disconnect", action="store_true", default=True)
     parser.add_argument("--no-protect-on-disconnect", dest="protect_on_disconnect", action="store_false")
@@ -1663,6 +1712,10 @@ def main() -> None:
         parser.error("--async 与 --acp-enable（ACP/CFG）不能同时使用；异步 worker 无法在后台正确配对 CFG 两次前向。")
     if args.infer_async and args.async_rtc_delay_buffer_b <= 0:
         parser.error("--async-rtc-delay-buffer-b 必须为正数。")
+    if args.infer_async and args.async_rtc_inference_delay_min < 0:
+        parser.error("--async-rtc-inference-delay-min 必须为非负数。")
+    if args.infer_async and args.async_rtc_max_guidance_weight < 0:
+        parser.error("--async-rtc-max-guidance-weight 必须为非负数。")
     if args.acp_cfg_beta < 0:
         parser.error("--acp-cfg-beta 必须为非负数。")
 
@@ -1724,6 +1777,15 @@ def main() -> None:
         stats_path=args.stats_path,
         policy_cfg=policy_cfg,
     )
+    if args.infer_async:
+        if not isinstance(policy, PI05Policy):
+            parser.error("--async 需要 PI05 (pi05) 策略 checkpoint。")
+        apply_pi05_rtc_for_inference(
+            policy,
+            max_guidance_weight=float(args.async_rtc_max_guidance_weight),
+            rtc_debug=bool(args.async_rtc_debug),
+        )
+
     dataset_features = _build_dataset_features(camera_configs)
     raw_recorder: TrainRawEpisodeRecorder | None = None
     if args.raw_train_record_dir is not None:
@@ -1826,71 +1888,15 @@ def main() -> None:
                 rtc_delay_buffer_b=args.async_rtc_delay_buffer_b,
                 rtc_d_init=args.async_rtc_d_init,
             )
-            bootstrap_obs = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
-            _bootstrap_predict_t0 = time.perf_counter()
-            bootstrap_act = _predict_action_chunk_full(
-                robot_observation=bootstrap_obs,
-                dataset_features=dataset_features,
-                policy=policy,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                device=device,
-                task=args.task,
-                robot_type="arx5_dual",
-                use_amp=policy_cfg.use_amp,
-            )
-            logger.info(
-                "双臂 async bootstrap：predict_wall_s=%.4f",
-                time.perf_counter() - _bootstrap_predict_t0,
-            )
-            if len(bootstrap_act) < infer_ctl.s_min:
-                logger.error(
-                    "双臂 async bootstrap：chunk 长度 %d < s_min (%d)；退出。",
-                    len(bootstrap_act),
-                    infer_ctl.s_min,
-                )
-                sys.exit(1)
-            infer_ctl.actions_cur = bootstrap_act
-            infer_ctl.idx = 0
-            infer_ctl.chunk_serial = 1
-            infer_ctl.obs_cur = bootstrap_obs
-            logger.info(
-                "双臂 async bootstrap：s(idx_at_predict_start)=0 chunk_serial=%d（加载后）",
-                infer_ctl.chunk_serial,
-            )
             infer_stop_evt = threading.Event()
             infer_pause_evt = threading.Event()
             infer_seg_roll_lock = threading.Lock()
-            if state != LoopState.RUNNING:
-                infer_pause_evt.set()
             if args.record_dir is not None:
                 infer_round_lock = threading.Lock()
                 infer_round_holder = [round_index]
-                with infer_round_lock:
-                    ri_boot = infer_round_holder[0]
-                    infer_round_holder[0] = ri_boot + 1
-                st_list = [float(bootstrap_obs[k]) for k in STATE_KEYS]
-                bs_dir = _save_chunk_io(
-                    record_dir=args.record_dir,
-                    round_index=ri_boot,
-                    observation=bootstrap_obs,
-                    state=st_list,
-                    actions=bootstrap_act,
-                    camera_names=camera_names,
-                )
-                logger.info("双臂 async：bootstrap chunk %d 已保存至 %s", ri_boot, bs_dir)
             else:
                 infer_round_holder = None
                 infer_round_lock = None
-            left_bg = [round(float(a[LEFT_STATE_KEYS[-1]]), 4) for a in bootstrap_act]
-            right_bg = [round(float(a[RIGHT_STATE_KEYS[-1]]), 4) for a in bootstrap_act]
-            logger.info(
-                "双臂 async：bootstrap %d 步 horizon。左夹爪:%s 右夹爪:%s",
-                len(bootstrap_act),
-                left_bg,
-                right_bg,
-            )
-            _log_predicted_actions(bootstrap_act)
             dual_async_worker_kwargs = {
                 "ctl": infer_ctl,
                 "stop_event": infer_stop_evt,
@@ -1901,7 +1907,10 @@ def main() -> None:
                 "postprocessor": postprocessor,
                 "device": device,
                 "task": args.task,
+                "robot_type": "arx5_dual",
                 "use_amp": policy_cfg.use_amp,
+                "policy_chunk_size": int(policy_cfg.chunk_size),
+                "async_rtc_delay_min": int(args.async_rtc_inference_delay_min),
                 "record_dir": args.record_dir,
                 "camera_names": camera_names,
                 "record_round_holder": infer_round_holder,
@@ -1909,13 +1918,96 @@ def main() -> None:
                 "recording_segment_lock": infer_seg_roll_lock,
                 "raw_recorder": raw_recorder,
             }
-            infer_worker_thr = threading.Thread(
-                target=_dual_async_inference_worker,
-                kwargs=dual_async_worker_kwargs,
-                daemon=True,
-                name="dual-arx5-async-policy",
-            )
-            infer_worker_thr.start()
+
+            if keyboard is None:
+                bootstrap_obs = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+                logger.info(
+                    "双臂 async bootstrap 前（与 cmd14 同序：右7+左7）\n  obs14=%s",
+                    _state_cmd14_from_observation(bootstrap_obs),
+                )
+                _bootstrap_predict_t0 = time.perf_counter()
+                _H_rtc = int(policy_cfg.chunk_size)
+                _boot_eh = _execution_horizon_kwarg(horizon=_H_rtc, s_steps=0, d_used=0)
+                bootstrap_act = _chunk_tensor_to_action_dict_list(
+                    _predict_pi05_action_chunk_rtc(
+                        robot_observation=bootstrap_obs,
+                        dataset_features=dataset_features,
+                        policy=policy,
+                        preprocessor=preprocessor,
+                        postprocessor=postprocessor,
+                        device=device,
+                        task=args.task,
+                        robot_type="arx5_dual",
+                        use_amp=policy_cfg.use_amp,
+                        inference_delay=0,
+                        prev_chunk_left_over=None,
+                        execution_horizon=_boot_eh,
+                    ),
+                    dataset_features,
+                )
+                logger.info(
+                    "双臂 async bootstrap：predict_wall_s=%.4f",
+                    time.perf_counter() - _bootstrap_predict_t0,
+                )
+                if len(bootstrap_act) < infer_ctl.s_min:
+                    logger.error(
+                        "双臂 async bootstrap：chunk 长度 %d < s_min (%d)；退出。",
+                        len(bootstrap_act),
+                        infer_ctl.s_min,
+                    )
+                    sys.exit(1)
+                infer_ctl.actions_cur = bootstrap_act
+                infer_ctl.idx = 0
+                infer_ctl.chunk_serial = 1
+                infer_ctl.obs_cur = bootstrap_obs
+                logger.info(
+                    "双臂 async bootstrap：s(idx_at_predict_start)=0 chunk_serial=%d（加载后）",
+                    infer_ctl.chunk_serial,
+                )
+                if state != LoopState.RUNNING:
+                    infer_pause_evt.set()
+                if args.record_dir is not None:
+                    assert infer_round_lock is not None
+                    assert infer_round_holder is not None
+                    with infer_round_lock:
+                        ri_boot = infer_round_holder[0]
+                        infer_round_holder[0] = ri_boot + 1
+                    st_list = [float(bootstrap_obs[k]) for k in STATE_KEYS]
+                    bs_dir = _save_chunk_io(
+                        record_dir=args.record_dir,
+                        round_index=ri_boot,
+                        observation=bootstrap_obs,
+                        state=st_list,
+                        actions=bootstrap_act,
+                        camera_names=camera_names,
+                    )
+                    logger.info("双臂 async：bootstrap chunk %d 已保存至 %s", ri_boot, bs_dir)
+                left_bg = [round(float(a[LEFT_STATE_KEYS[0]]), 4) for a in bootstrap_act]
+                right_bg = [round(float(a[RIGHT_STATE_KEYS[0]]), 4) for a in bootstrap_act]
+                logger.info(
+                    "双臂 async：bootstrap %d 步 horizon。左手第一关节:%s 右手第一关节:%s",
+                    len(bootstrap_act),
+                    left_bg,
+                    right_bg,
+                )
+                _log_predicted_actions(bootstrap_act)
+                infer_worker_thr = threading.Thread(
+                    target=_dual_async_inference_worker,
+                    kwargs=dual_async_worker_kwargs,
+                    daemon=True,
+                    name="dual-arx5-async-policy",
+                )
+                infer_worker_thr.start()
+            else:
+                infer_ctl.actions_cur = []
+                infer_ctl.idx = 0
+                infer_ctl.chunk_serial = 0
+                infer_ctl.obs_cur = {}
+                infer_worker_thr = None
+                infer_pause_evt.set()
+                logger.info(
+                    "双臂 async：尚未进行第一段推理；请按 [R] 开始（将运行 bootstrap 并启动后台推理线程）。"
+                )
 
         while running:
             if keyboard is not None:
@@ -1992,17 +2084,29 @@ def main() -> None:
                             infer_worker_thr = None
                         infer_stop_evt.clear()
                         obs_rb = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+                        logger.info(
+                            "双臂 async [R] bootstrap 前（与 cmd14 同序：右7+左7）\n  obs14=%s",
+                            _state_cmd14_from_observation(obs_rb),
+                        )
                         _r_bootstrap_predict_t0 = time.perf_counter()
-                        acts_rb = _predict_action_chunk_full(
-                            robot_observation=obs_rb,
-                            dataset_features=dataset_features,
-                            policy=policy,
-                            preprocessor=preprocessor,
-                            postprocessor=postprocessor,
-                            device=device,
-                            task=args.task,
-                            robot_type="arx5_dual",
-                            use_amp=policy_cfg.use_amp,
+                        _H_rb = int(policy_cfg.chunk_size)
+                        _rb_eh = _execution_horizon_kwarg(horizon=_H_rb, s_steps=0, d_used=0)
+                        acts_rb = _chunk_tensor_to_action_dict_list(
+                            _predict_pi05_action_chunk_rtc(
+                                robot_observation=obs_rb,
+                                dataset_features=dataset_features,
+                                policy=policy,
+                                preprocessor=preprocessor,
+                                postprocessor=postprocessor,
+                                device=device,
+                                task=args.task,
+                                robot_type="arx5_dual",
+                                use_amp=policy_cfg.use_amp,
+                                inference_delay=0,
+                                prev_chunk_left_over=None,
+                                execution_horizon=_rb_eh,
+                            ),
+                            dataset_features,
                         )
                         logger.info(
                             "双臂 async [R] bootstrap：predict_wall_s=%.4f",
@@ -2016,6 +2120,20 @@ def main() -> None:
                             )
                             running = False
                             continue
+                        if args.record_dir is not None and infer_round_holder is not None and infer_round_lock is not None:
+                            with infer_round_lock:
+                                ri_rb = infer_round_holder[0]
+                                infer_round_holder[0] = ri_rb + 1
+                            st_rb = [float(obs_rb[k]) for k in STATE_KEYS]
+                            rb_dir = _save_chunk_io(
+                                record_dir=args.record_dir,
+                                round_index=ri_rb,
+                                observation=obs_rb,
+                                state=st_rb,
+                                actions=acts_rb,
+                                camera_names=camera_names,
+                            )
+                            logger.info("双臂 async：[R] bootstrap chunk %d 已保存至 %s", ri_rb, rb_dir)
                         with infer_ctl.lock:
                             infer_ctl.actions_cur = acts_rb
                             infer_ctl.idx = 0
@@ -2143,10 +2261,17 @@ def main() -> None:
                     )
 
                 left_joint, right_joint = _split_dual_action(action)
+                cmd14 = [round(float(action[k]), 4) for k in STATE_KEYS]
+                obs14 = _state_cmd14_from_observation(observation)
                 logger.info(
-                    "双臂 async 步进：chunk_serial=%d index_in_chunk=%d",
+                    "双臂 async 步进：chunk_serial=%d index_in_chunk=%d\n"
+                    "  cmd14=%s\n"
+                    "  obs14=%s\n"
+                    "  （STATE_KEYS 顺序：右7+左7）",
                     chunk_ix,
                     idx_at_step,
+                    cmd14,
+                    obs14,
                 )
                 left_thread = threading.Thread(target=left_arm.send_joint, args=(left_joint,))
                 right_thread = threading.Thread(target=right_arm.send_joint, args=(right_joint,))
@@ -2267,13 +2392,13 @@ def main() -> None:
                 time.sleep(0.1)
                 continue
 
-            left_grippers = [round(float(action[LEFT_STATE_KEYS[-1]]), 4) for action in actions]
-            right_grippers = [round(float(action[RIGHT_STATE_KEYS[-1]]), 4) for action in actions]
+            left_joint1 = [round(float(action[LEFT_STATE_KEYS[0]]), 4) for action in actions]
+            right_joint1 = [round(float(action[RIGHT_STATE_KEYS[0]]), 4) for action in actions]
             logger.info(
-                "Predicted %d actions. Left grippers: %s Right grippers: %s",
+                "Predicted %d actions. Left joint 1: %s Right joint 1: %s",
                 len(actions),
-                left_grippers,
-                right_grippers,
+                left_joint1,
+                right_joint1,
             )
             _log_predicted_actions(actions)
             request_next_chunk = False
