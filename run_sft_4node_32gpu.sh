@@ -82,6 +82,11 @@ GRADIENT_CHECKPOINTING="${GRADIENT_CHECKPOINTING:-true}"
 POLICY_PUSH_TO_HUB="${POLICY_PUSH_TO_HUB:-false}"
 HF_CACHE_DIR="${HF_CACHE_DIR:-}"
 HF_LOCAL_FILES_ONLY="${HF_LOCAL_FILES_ONLY:-false}"
+ENABLE_LORA="${ENABLE_LORA:-false}"
+LORA_R="${LORA_R:-16}"
+LORA_ALPHA="${LORA_ALPHA:-32}"
+LORA_DROPOUT="${LORA_DROPOUT:-0.05}"
+LORA_BIAS="${LORA_BIAS:-none}"
 
 RUN_BASE="${RUN_BASE:-/mnt/data/ljh}"
 CACHE_BASE="${CACHE_BASE:-/mnt/data1/ljh/.cache}"
@@ -170,6 +175,11 @@ echo "[INFO] scheduler_decay_lr: $SCHEDULER_DECAY_LR"
 echo "[INFO] policy_compile: $POLICY_COMPILE"
 echo "[INFO] policy_compile_mode: $POLICY_COMPILE_MODE"
 echo "[INFO] gradient_checkpointing: $GRADIENT_CHECKPOINTING"
+echo "[INFO] enable_lora: $ENABLE_LORA"
+echo "[INFO] lora_r: $LORA_R"
+echo "[INFO] lora_alpha: $LORA_ALPHA"
+echo "[INFO] lora_dropout: $LORA_DROPOUT"
+echo "[INFO] lora_bias: $LORA_BIAS"
 echo "[INFO] hf_cache_dir: $HF_CACHE_DIR"
 echo "[INFO] hf_local_files_only: $HF_LOCAL_FILES_ONLY"
 echo "[INFO] nccl_debug: ${NCCL_DEBUG:-<unset>}"
@@ -188,6 +198,16 @@ if ! command -v accelerate >/dev/null 2>&1; then
   exit 1
 fi
 
+PEFT_ARGS=()
+if [[ "$ENABLE_LORA" == "true" || "$ENABLE_LORA" == "1" || "$ENABLE_LORA" == "yes" || "$ENABLE_LORA" == "on" ]]; then
+  PEFT_ARGS+=(
+    --peft.method_type=LORA
+    --peft.r="$LORA_R"
+    --peft.lora_alpha="$LORA_ALPHA"
+    --peft.lora_dropout="$LORA_DROPOUT"
+    --peft.bias="$LORA_BIAS"
+  )
+fi
 
 TEST_LOSS_ARGS=(
   --dataset.test_split_ratio="$TEST_SPLIT_RATIO"
@@ -224,6 +244,7 @@ accelerate launch \
   --policy.compile_mode="$POLICY_COMPILE_MODE" \
   --policy.push_to_hub="$POLICY_PUSH_TO_HUB" \
   --policy.empty_cameras=0 \
+  "${PEFT_ARGS[@]}" \
   --resume="$RESUME" \
   --job_name="pi05_${NUM_MACHINES}node${NUM_PROCESSES}gpu_towel_mid300_352ep_$RUN_ID" \
   --output_dir="$RUN_OUTPUT_DIR" \

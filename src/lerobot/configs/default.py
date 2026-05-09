@@ -97,3 +97,8 @@ class PeftConfig:
     # the rank used for the adapter. In general a higher rank means more trainable parameters and closer to full
     # fine-tuning.
     r: int = 16
+
+    # LoRA-specific settings. These names map directly to peft.LoraConfig.
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    bias: str = "none"

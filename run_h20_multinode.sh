@@ -28,6 +28,11 @@ DATASET_ROOT="${DATASET_ROOT:-}"
 DATASET_REPO_ID="${DATASET_REPO_ID:-}"
 POLICY_REPO_ID="${POLICY_REPO_ID:-}"
 RUN_ID="${RUN_ID:-dual_$(date +%Y%m%d_%H%M%S)}"
+ENABLE_LORA="${ENABLE_LORA:-false}"
+LORA_R="${LORA_R:-16}"
+LORA_ALPHA="${LORA_ALPHA:-32}"
+LORA_DROPOUT="${LORA_DROPOUT:-0.05}"
+LORA_BIAS="${LORA_BIAS:-none}"
 
 if [[ -z "$CONDA_SH" ]]; then
   for CANDIDATE in \
@@ -126,6 +131,7 @@ echo "[INFO] test_loss_batches: $TEST_LOSS_BATCHES"
 echo "[INFO] test_loss_freq: ${TEST_LOSS_FREQ:-<log_freq>}"
 echo "[INFO] num_machines: $NUM_MACHINES"
 echo "[INFO] num_processes: $NUM_PROCESSES"
+echo "[INFO] enable_lora: $ENABLE_LORA"
 if [[ -n "$DATASET_ROOT" ]]; then
   echo "[INFO] dataset_root: $DATASET_ROOT"
 fi
@@ -150,6 +156,11 @@ exec env \
   DATASET_ROOT="$DATASET_ROOT" \
   DATASET_REPO_ID="$DATASET_REPO_ID" \
   POLICY_REPO_ID="$POLICY_REPO_ID" \
+  ENABLE_LORA="$ENABLE_LORA" \
+  LORA_R="$LORA_R" \
+  LORA_ALPHA="$LORA_ALPHA" \
+  LORA_DROPOUT="$LORA_DROPOUT" \
+  LORA_BIAS="$LORA_BIAS" \
   WANDB_ENABLE="$WANDB_ENABLE" \
   WANDB_DISABLE_ARTIFACT="$WANDB_DISABLE_ARTIFACT" \
   WANDB_MODE="$WANDB_MODE" \

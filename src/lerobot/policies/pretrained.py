@@ -377,6 +377,11 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
             else:
                 raise ValueError(f"Init type '{init_type}' unknown for PEFT method {peft_method_type}.")
 
+        if peft_method_type != PeftType.LORA:
+            cli_overrides.pop("lora_alpha", None)
+            cli_overrides.pop("lora_dropout", None)
+            cli_overrides.pop("bias", None)
+
         return cli_overrides
 
     def _build_peft_config(self, cli_overrides: dict):

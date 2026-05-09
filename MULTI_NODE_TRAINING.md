@@ -44,6 +44,43 @@ HF_LOCAL_FILES_ONLY=true \
 bash run_h20_multinode.sh
 ```
 
+默认情况下，上面的 SFT 是 pi05 全量微调：未传入 `--peft.*` 参数时，`lerobot_train.py`
+不会包装 PEFT adapter，optimizer 会更新 pi05 中所有 `requires_grad=True` 的参数。
+
+## pi05 LoRA 微调
+
+LoRA 微调通过 `ENABLE_LORA=true` 开启。默认策略是只给 pi05 的 action expert attention
+中的 `q_proj` / `v_proj` 添加 LoRA adapter，并完整训练动作相关投影层：
+`action_in_proj`、`action_out_proj`、`time_mlp_in`、`time_mlp_out`。
+
+```bash
+cd /mnt/data1/ljh/Evo-RL-git
+
+RUN_ID=pi05_lora_smoke \
+ENABLE_LORA=true \
+LORA_R=16 \
+LORA_ALPHA=32 \
+LORA_DROPOUT=0.05 \
+LORA_BIAS=none \
+WANDB_ENABLE=false \
+WANDB_MODE=disabled \
+HF_LOCAL_FILES_ONLY=true \
+TRAIN_STEPS=1000 \
+BATCH_SIZE=32 \
+bash run_h20_multinode.sh
+```
+
+LoRA 相关环境变量：
+
+- `ENABLE_LORA`：为 `true` / `1` / `yes` / `on` 时启用 PEFT LoRA。
+- `LORA_R`：LoRA rank，默认 `16`。
+- `LORA_ALPHA`：LoRA scaling alpha，默认 `32`。
+- `LORA_DROPOUT`：LoRA dropout，默认 `0.05`。
+- `LORA_BIAS`：LoRA bias 策略，默认 `none`。
+
+启用 LoRA 后，checkpoint 中保存 adapter 权重和配置，同时保存 policy、train config
+以及 processor 配置，便于后续 resume 或 eval 加载。
+
 ## SFT train/test loss
 
 SFT 默认按 episode 做 `95/5` 的 train/test 划分。训练只采样 train episodes；
@@ -63,6 +100,71 @@ checkpoint、日志、WandB 和输出目录。
 - `TEST_SPLIT_RATIO`：测试集 episode 比例，默认 `0.05`。设为 `0` 可关闭 test loss。
 - `TEST_LOSS_BATCHES`：每次最多抽样的 test batch 数，默认 `8`。
 - `TEST_LOSS_FREQ`：test loss 频率；为空时使用 `LOG_FREQ`。
+
+## cluster_0 / cluster_3 快速冒烟
+
+如果 `h20-1` 和 `h20-0` 正在运行训练，可以使用空闲的 `cluster_0` 和 `cluster_3`
+做短步数冒烟。两台机器需要保持相同路径：`/mnt/data1/ljh/Evo-RL-git`、
+`/mnt/data1/ljh/dataset/lerobot_socks_short1400_v3` 和 conda 环境 `evo-rl_ljh`。
+
+```bash
+cd /mnt/data1/ljh/Evo-RL-git
+
+RUN_ID=pi05_lora_cluster_smoke \
+NODE_HOSTS_CSV=cluster_0,cluster_3 \
+MAIN_PROCESS_IP=10.0.0.203 \
+CONDA_ENV_NAME=evo-rl_ljh \
+ENABLE_LORA=true \
+HF_LOCAL_FILES_ONLY=true \
+WANDB_ENABLE=false \
+WANDB_MODE=disabled \
+TRAIN_STEPS=2 \
+BATCH_SIZE=1 \
+LOG_FREQ=1 \
+SAVE_FREQ=2 \
+DATASET_ROOT=/mnt/data1/ljh/dataset/lerobot_socks_short1400_v3 \
+DATASET_REPO_ID=local/socks_short1400_v3 \
+SYNC_PROJECT=0 \
+SYNC_DATASET=0 \
+bash run_h20_a800_4node.sh
+```
+
+冒烟通过标准：
+
+- 两台机器 16 个进程完成 rendezvous。
+- 日志出现 `Using PEFT! Wrapping model.`。
+- `num_learnable_params` 明显小于 `num_total_params`。
+- 至少完成 2 个 update step，并在 step 2 生成 checkpoint。
+
+日志默认写入 `/mnt/data1/ljh/Evo-RL-logs`。本地和远端日志文件名会包含机器标识和 `RUN_ID`。
+
+也可以只使用 `cluster_0` 的本地 towel 数据集做单机 LoRA 冒烟：
+
+```bash
+cd /mnt/data1/ljh/Evo-RL-git
+
+RUN_ID=pi05_lora_cluster0_towel_smoke \
+NODE_HOSTS_CSV=cluster_0 \
+MAIN_PROCESS_IP=10.0.0.203 \
+NUM_MACHINES=1 \
+NUM_PROCESSES=8 \
+CONDA_ENV_NAME=evo-rl_ljh \
+ENABLE_LORA=true \
+HF_LOCAL_FILES_ONLY=true \
+WANDB_ENABLE=false \
+WANDB_MODE=disabled \
+TRAIN_STEPS=2 \
+BATCH_SIZE=1 \
+LOG_FREQ=1 \
+SAVE_FREQ=2 \
+TEST_SPLIT_RATIO=0.05 \
+TEST_LOSS_BATCHES=1 \
+SYNC_PROJECT=0 \
+SYNC_DATASET=0 \
+DATASET_ROOT=/mnt/data1/ljh/dataset/lerobot_towel_mid300_left_right_50 \
+DATASET_REPO_ID=local/towel_mid300_left_right_50 \
+bash run_h20_a800_4node.sh
+```
 
 ## 集群布局和路径约定
 
