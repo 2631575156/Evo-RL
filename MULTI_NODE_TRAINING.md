@@ -27,6 +27,7 @@ POLICY_COMPILE=false \
 POLICY_COMPILE_MODE=reduce-overhead \
 GRADIENT_CHECKPOINTING=true \
 HF_LOCAL_FILES_ONLY=true \
+TEST_SPLIT_RATIO=0.0 \
 DATASET_ROOT=/mnt/efs_1/lerobot_socks3000_clean_len300_750 \
 DATASET_REPO_ID=local/socks3000_clean_len300_750 \
 bash run_h20_multinode.sh
@@ -43,7 +44,25 @@ HF_LOCAL_FILES_ONLY=true \
 bash run_h20_multinode.sh
 ```
 
-日志默认写入 `/mnt/data1/ljh/Evo-RL-logs`。本地和远端日志文件名会包含机器标识和 `RUN_ID`。
+## SFT train/test loss
+
+SFT 默认按 episode 做 `95/5` 的 train/test 划分。训练只采样 train episodes；
+test episodes 只用于定期前向计算 loss，不做 backward，也不会写入 dataset。写入仍只发生在
+checkpoint、日志、WandB 和输出目录。
+
+测试 loss 默认跟随 `LOG_FREQ` 记录，WandB 曲线名为：
+
+- `train/loss`
+- `eval/test_loss`
+- `eval/test_loss_batches`
+- `eval/test_num_frames`
+- `eval/test_num_episodes`
+
+相关环境变量：
+
+- `TEST_SPLIT_RATIO`：测试集 episode 比例，默认 `0.05`。设为 `0` 可关闭 test loss。
+- `TEST_LOSS_BATCHES`：每次最多抽样的 test batch 数，默认 `8`。
+- `TEST_LOSS_FREQ`：test loss 频率；为空时使用 `LOG_FREQ`。
 
 ## 集群布局和路径约定
 

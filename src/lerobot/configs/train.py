@@ -64,6 +64,8 @@ class TrainPipelineConfig(HubMixin):
     steps: int = 100_000
     eval_freq: int = 20_000
     log_freq: int = 200
+    test_loss_freq: int | None = None
+    test_loss_batches: int = 8
     tolerance_s: float = 1e-4
     save_checkpoint: bool = True
     # Checkpoint is saved every `save_freq` training iterations and after the last training step.
@@ -137,6 +139,13 @@ class TrainPipelineConfig(HubMixin):
 
         if isinstance(self.dataset.repo_id, list):
             raise NotImplementedError("LeRobotMultiDataset is not currently implemented.")
+
+        if not 0.0 <= self.dataset.test_split_ratio < 1.0:
+            raise ValueError("'dataset.test_split_ratio' must be within [0, 1).")
+        if self.test_loss_freq is not None and self.test_loss_freq < 0:
+            raise ValueError("'test_loss_freq' must be >= 0 when provided.")
+        if self.test_loss_batches < 0:
+            raise ValueError("'test_loss_batches' must be >= 0.")
 
         if not self.use_policy_training_preset and (self.optimizer is None or self.scheduler is None):
             raise ValueError("Optimizer and Scheduler must be set when the policy presets are not used.")

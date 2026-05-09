@@ -35,6 +35,8 @@ class DatasetConfig:
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_codec)
     streaming: bool = False
+    test_split_ratio: float = 0.05
+    split_seed: int | None = None
 
 
 @dataclass

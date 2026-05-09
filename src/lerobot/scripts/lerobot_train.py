@@ -15,9 +15,11 @@
 # limitations under the License.
 import dataclasses
 import logging
+import math
 import os
 import time
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from pprint import pformat
 from typing import Any
@@ -56,6 +58,148 @@ from lerobot.utils.utils import (
     has_method,
     init_logging,
 )
+
+
+@dataclass
+class TrainTestSplit:
+    train_episodes: list[int]
+    test_episodes: list[int]
+    train_frame_indices: list[int]
+    test_frame_indices: list[int]
+
+
+def _to_int(value: Any) -> int:
+    if isinstance(value, torch.Tensor):
+        return int(value.item())
+    return int(value)
+
+
+def _selected_episode_indices(dataset: Any) -> list[int]:
+    if getattr(dataset, "episodes", None) is not None:
+        return [int(ep) for ep in dataset.episodes]
+    return list(range(int(dataset.meta.total_episodes)))
+
+
+def _split_episode_indices(dataset: Any, cfg: TrainPipelineConfig) -> tuple[list[int], list[int]] | None:
+    ratio = cfg.dataset.test_split_ratio
+    if ratio <= 0:
+        return None
+    if cfg.dataset.streaming:
+        logging.warning("Test loss is disabled because dataset.streaming=true.")
+        return None
+
+    episodes = _selected_episode_indices(dataset)
+    if len(episodes) < 2:
+        logging.warning("Test loss is disabled because the selected dataset has fewer than 2 episodes.")
+        return None
+
+    seed = cfg.dataset.split_seed if cfg.dataset.split_seed is not None else cfg.seed
+    seed = 0 if seed is None else int(seed)
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    perm = torch.randperm(len(episodes), generator=generator).tolist()
+    shuffled = [episodes[i] for i in perm]
+
+    test_count = max(1, math.ceil(len(shuffled) * ratio))
+    test_count = min(test_count, len(shuffled) - 1)
+    test_episodes = sorted(shuffled[:test_count])
+    train_episodes = sorted(shuffled[test_count:])
+    return train_episodes, test_episodes
+
+
+def _episode_frame_indices(dataset: Any, episodes: list[int], drop_n_last_frames: int = 0) -> list[int]:
+    episode_set = set(episodes)
+    episode_to_index = {
+        episode_idx: _to_int(to_index)
+        for episode_idx, to_index in enumerate(dataset.meta.episodes["dataset_to_index"])
+    }
+    frame_indices: list[int] = []
+    for relative_idx, (episode_idx, absolute_idx) in enumerate(
+        zip(dataset.hf_dataset["episode_index"], dataset.hf_dataset["index"], strict=True)
+    ):
+        episode_idx = _to_int(episode_idx)
+        if episode_idx not in episode_set:
+            continue
+        absolute_idx = _to_int(absolute_idx)
+        if drop_n_last_frames > 0 and absolute_idx >= episode_to_index[episode_idx] - drop_n_last_frames:
+            continue
+        frame_indices.append(relative_idx)
+    return frame_indices
+
+
+def build_train_test_split(dataset: Any, cfg: TrainPipelineConfig) -> TrainTestSplit | None:
+    episode_split = _split_episode_indices(dataset, cfg)
+    if episode_split is None:
+        return None
+
+    train_episodes, test_episodes = episode_split
+    drop_n_last_frames = int(getattr(cfg.policy, "drop_n_last_frames", 0) or 0)
+    train_frame_indices = _episode_frame_indices(dataset, train_episodes, drop_n_last_frames)
+    test_frame_indices = _episode_frame_indices(dataset, test_episodes, drop_n_last_frames)
+
+    if not train_frame_indices or not test_frame_indices:
+        logging.warning(
+            "Test loss is disabled because train/test split produced empty frame indices "
+            "(train_frames=%d, test_frames=%d).",
+            len(train_frame_indices),
+            len(test_frame_indices),
+        )
+        return None
+
+    return TrainTestSplit(
+        train_episodes=train_episodes,
+        test_episodes=test_episodes,
+        train_frame_indices=train_frame_indices,
+        test_frame_indices=test_frame_indices,
+    )
+
+
+def _infer_batch_size(batch: Any) -> int:
+    if isinstance(batch, torch.Tensor) and batch.ndim > 0:
+        return int(batch.shape[0])
+    if isinstance(batch, dict):
+        for value in batch.values():
+            batch_size = _infer_batch_size(value)
+            if batch_size > 0:
+                return batch_size
+    if isinstance(batch, (list, tuple)) and batch:
+        return len(batch)
+    return 0
+
+
+def evaluate_test_loss(
+    policy: PreTrainedPolicy,
+    test_dl_iter: Any,
+    preprocessor: Any,
+    accelerator: Accelerator,
+    max_batches: int,
+) -> dict[str, float]:
+    policy.eval()
+    local_sum = torch.tensor(0.0, device=accelerator.device)
+    local_count = torch.tensor(0.0, device=accelerator.device)
+    local_batches = torch.tensor(0.0, device=accelerator.device)
+
+    with torch.no_grad():
+        for _ in range(max_batches):
+            batch = preprocessor(next(test_dl_iter))
+            batch_size = max(1, _infer_batch_size(batch))
+            with accelerator.autocast():
+                loss, _ = policy.forward(batch)
+            loss = loss.detach().float().mean()
+            local_sum += loss * batch_size
+            local_count += batch_size
+            local_batches += 1
+
+    gathered = accelerator.gather_for_metrics(
+        torch.stack((local_sum, local_count, local_batches)).unsqueeze(0)
+    ).reshape(-1, 3)
+    total_sum = gathered[:, 0].sum().item()
+    total_count = gathered[:, 1].sum().item()
+    total_batches = gathered[:, 2].sum().item()
+    policy.train()
+
+    test_loss = total_sum / total_count if total_count > 0 else float("nan")
+    return {"test_loss": test_loss, "test_loss_batches": total_batches}
 
 
 def update_policy(
@@ -403,6 +547,64 @@ def train(
     num_learnable_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
     num_total_params = sum(p.numel() for p in policy.parameters())
 
+    split = build_train_test_split(dataset, cfg)
+    train_num_frames = dataset.num_frames
+    train_num_episodes = dataset.num_episodes
+    test_num_frames = 0
+    test_num_episodes = 0
+
+    if split is not None:
+        train_dataset = torch.utils.data.Subset(dataset, split.train_frame_indices)
+        test_dataset = torch.utils.data.Subset(dataset, split.test_frame_indices)
+        train_num_frames = len(split.train_frame_indices)
+        train_num_episodes = len(split.train_episodes)
+        test_num_frames = len(split.test_frame_indices)
+        test_num_episodes = len(split.test_episodes)
+        dataloader = torch.utils.data.DataLoader(
+            train_dataset,
+            num_workers=cfg.num_workers,
+            batch_size=cfg.batch_size,
+            shuffle=True,
+            pin_memory=device.type == "cuda",
+            drop_last=False,
+            prefetch_factor=2 if cfg.num_workers > 0 else None,
+        )
+        test_dataloader = torch.utils.data.DataLoader(
+            test_dataset,
+            num_workers=cfg.num_workers,
+            batch_size=cfg.batch_size,
+            shuffle=False,
+            pin_memory=device.type == "cuda",
+            drop_last=False,
+            prefetch_factor=2 if cfg.num_workers > 0 else None,
+        )
+    else:
+        test_dataloader = None
+        # create dataloader for offline training
+        if hasattr(cfg.policy, "drop_n_last_frames"):
+            shuffle = False
+            sampler = EpisodeAwareSampler(
+                dataset.meta.episodes["dataset_from_index"],
+                dataset.meta.episodes["dataset_to_index"],
+                episode_indices_to_use=dataset.episodes,
+                drop_n_last_frames=cfg.policy.drop_n_last_frames,
+                shuffle=True,
+            )
+        else:
+            shuffle = True
+            sampler = None
+
+        dataloader = torch.utils.data.DataLoader(
+            dataset,
+            num_workers=cfg.num_workers,
+            batch_size=cfg.batch_size,
+            shuffle=shuffle and not cfg.dataset.streaming,
+            sampler=sampler,
+            pin_memory=device.type == "cuda",
+            drop_last=False,
+            prefetch_factor=2 if cfg.num_workers > 0 else None,
+        )
+
     if is_main_process:
         logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
         if cfg.env is not None:
@@ -414,43 +616,32 @@ def train(
         logging.info(f"{cfg.steps=} ({format_big_number(cfg.steps)})")
         logging.info(f"{dataset.num_frames=} ({format_big_number(dataset.num_frames)})")
         logging.info(f"{dataset.num_episodes=}")
+        if split is not None:
+            logging.info(
+                "SFT train/test split: train_episodes=%d train_frames=%d test_episodes=%d test_frames=%d",
+                train_num_episodes,
+                train_num_frames,
+                test_num_episodes,
+                test_num_frames,
+            )
         num_processes = accelerator.num_processes
         effective_bs = cfg.batch_size * num_processes
         logging.info(f"Effective batch size: {cfg.batch_size} x {num_processes} = {effective_bs}")
         logging.info(f"{num_learnable_params=} ({format_big_number(num_learnable_params)})")
         logging.info(f"{num_total_params=} ({format_big_number(num_total_params)})")
 
-    # create dataloader for offline training
-    if hasattr(cfg.policy, "drop_n_last_frames"):
-        shuffle = False
-        sampler = EpisodeAwareSampler(
-            dataset.meta.episodes["dataset_from_index"],
-            dataset.meta.episodes["dataset_to_index"],
-            episode_indices_to_use=dataset.episodes,
-            drop_n_last_frames=cfg.policy.drop_n_last_frames,
-            shuffle=True,
-        )
-    else:
-        shuffle = True
-        sampler = None
-
-    dataloader = torch.utils.data.DataLoader(
-        dataset,
-        num_workers=cfg.num_workers,
-        batch_size=cfg.batch_size,
-        shuffle=shuffle and not cfg.dataset.streaming,
-        sampler=sampler,
-        pin_memory=device.type == "cuda",
-        drop_last=False,
-        prefetch_factor=2 if cfg.num_workers > 0 else None,
-    )
-
     # Prepare everything with accelerator
     accelerator.wait_for_everyone()
-    policy, optimizer, dataloader, lr_scheduler = accelerator.prepare(
-        policy, optimizer, dataloader, lr_scheduler
-    )
+    if test_dataloader is not None:
+        policy, optimizer, dataloader, test_dataloader, lr_scheduler = accelerator.prepare(
+            policy, optimizer, dataloader, test_dataloader, lr_scheduler
+        )
+    else:
+        policy, optimizer, dataloader, lr_scheduler = accelerator.prepare(
+            policy, optimizer, dataloader, lr_scheduler
+        )
     dl_iter = cycle(dataloader)
+    test_dl_iter = cycle(test_dataloader) if test_dataloader is not None else None
 
     policy.train()
 
@@ -467,8 +658,8 @@ def train(
     effective_batch_size = cfg.batch_size * accelerator.num_processes
     train_tracker = MetricsTracker(
         cfg.batch_size,
-        dataset.num_frames,
-        dataset.num_episodes,
+        train_num_frames,
+        train_num_episodes,
         train_metrics,
         initial_step=step,
         accelerator=accelerator,
@@ -531,6 +722,13 @@ def train(
         is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0 and is_main_process
         is_saving_step = step % cfg.save_freq == 0 or step == cfg.steps
         is_eval_step = cfg.eval_freq > 0 and step % cfg.eval_freq == 0
+        test_loss_freq = cfg.test_loss_freq if cfg.test_loss_freq is not None else cfg.log_freq
+        is_test_loss_step = (
+            test_dl_iter is not None
+            and test_loss_freq > 0
+            and cfg.test_loss_batches > 0
+            and step % test_loss_freq == 0
+        )
 
         if is_log_step:
             logging.info(train_tracker)
@@ -550,6 +748,30 @@ def train(
                     )
                 wandb_logger.log_dict(wandb_log_dict, step)
             train_tracker.reset_averages()
+
+        if is_test_loss_step:
+            test_metrics = evaluate_test_loss(
+                policy=policy,
+                test_dl_iter=test_dl_iter,
+                preprocessor=preprocessor,
+                accelerator=accelerator,
+                max_batches=cfg.test_loss_batches,
+            )
+            if is_main_process:
+                test_metrics.update(
+                    {
+                        "test_num_frames": test_num_frames,
+                        "test_num_episodes": test_num_episodes,
+                    }
+                )
+                logging.info(
+                    "SFT test loss at step %d: %.6f over %.0f distributed batches",
+                    step,
+                    test_metrics["test_loss"],
+                    test_metrics["test_loss_batches"],
+                )
+                if wandb_logger:
+                    wandb_logger.log_dict(test_metrics, step, mode="eval")
 
         if cfg.save_checkpoint and is_saving_step:
             if is_main_process:

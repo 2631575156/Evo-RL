@@ -71,6 +71,9 @@ TRAIN_STEPS="${TRAIN_STEPS:-20000}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 LOG_FREQ="${LOG_FREQ:-200}"
 SAVE_FREQ="${SAVE_FREQ:-2000}"
+TEST_SPLIT_RATIO="${TEST_SPLIT_RATIO:-0.05}"
+TEST_LOSS_BATCHES="${TEST_LOSS_BATCHES:-8}"
+TEST_LOSS_FREQ="${TEST_LOSS_FREQ:-}"
 OPTIMIZER_LR="${OPTIMIZER_LR:-1e-5}"
 SCHEDULER_DECAY_LR="${SCHEDULER_DECAY_LR:-1e-6}"
 POLICY_COMPILE="${POLICY_COMPILE:-false}"
@@ -159,6 +162,9 @@ echo "[INFO] batch_size: $BATCH_SIZE"
 echo "[INFO] global_batch_size: $((BATCH_SIZE * NUM_PROCESSES))"
 echo "[INFO] log_freq: $LOG_FREQ"
 echo "[INFO] save_freq: $SAVE_FREQ"
+echo "[INFO] test_split_ratio: $TEST_SPLIT_RATIO"
+echo "[INFO] test_loss_batches: $TEST_LOSS_BATCHES"
+echo "[INFO] test_loss_freq: ${TEST_LOSS_FREQ:-<log_freq>}"
 echo "[INFO] optimizer_lr: $OPTIMIZER_LR"
 echo "[INFO] scheduler_decay_lr: $SCHEDULER_DECAY_LR"
 echo "[INFO] policy_compile: $POLICY_COMPILE"
@@ -183,6 +189,13 @@ if ! command -v accelerate >/dev/null 2>&1; then
 fi
 
 
+TEST_LOSS_ARGS=(
+  --dataset.test_split_ratio="$TEST_SPLIT_RATIO"
+  --test_loss_batches="$TEST_LOSS_BATCHES"
+)
+if [[ -n "$TEST_LOSS_FREQ" ]]; then
+  TEST_LOSS_ARGS+=(--test_loss_freq="$TEST_LOSS_FREQ")
+fi
 
 accelerate launch \
   --multi_gpu \
@@ -204,6 +217,7 @@ accelerate launch \
   --batch_size="$BATCH_SIZE" \
   --log_freq="$LOG_FREQ" \
   --save_freq="$SAVE_FREQ" \
+  "${TEST_LOSS_ARGS[@]}" \
   --policy.dtype=bfloat16 \
   --policy.gradient_checkpointing="$GRADIENT_CHECKPOINTING" \
   --policy.compile_model="$POLICY_COMPILE" \
