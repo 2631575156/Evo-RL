@@ -40,6 +40,7 @@ class RTCConfig:
     # Core RTC settings
     # Todo change to exp
     prefix_attention_schedule: RTCAttentionSchedule = RTCAttentionSchedule.LINEAR
+    # Upper bound on RTC prefix guidance; 0 disables the guided correction (useful for debugging).
     max_guidance_weight: float = 10.0
     execution_horizon: int = 10
 
@@ -49,7 +50,7 @@ class RTCConfig:
 
     def __post_init__(self):
         """Validate RTC configuration parameters."""
-        if self.max_guidance_weight <= 0:
-            raise ValueError(f"max_guidance_weight must be positive, got {self.max_guidance_weight}")
+        if self.max_guidance_weight < 0:
+            raise ValueError(f"max_guidance_weight must be non-negative, got {self.max_guidance_weight}")
         if self.debug_maxlen <= 0:
             raise ValueError(f"debug_maxlen must be positive, got {self.debug_maxlen}")

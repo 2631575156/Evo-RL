@@ -16,6 +16,8 @@
 
 """Tests for RTC configuration module."""
 
+import pytest
+
 from lerobot.configs.types import RTCAttentionSchedule
 from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
@@ -63,3 +65,15 @@ def test_rtc_config_partial_initialization():
     assert config.prefix_attention_schedule == RTCAttentionSchedule.LINEAR
     assert config.execution_horizon == 10
     assert config.debug is False
+
+
+def test_rtc_config_max_guidance_weight_zero_allowed():
+    """Zero max_guidance_weight is valid (caps RTC guidance for debugging)."""
+    config = RTCConfig(max_guidance_weight=0.0, enabled=True)
+    assert config.max_guidance_weight == 0.0
+    assert config.enabled is True
+
+
+def test_rtc_config_max_guidance_weight_negative_raises():
+    with pytest.raises(ValueError, match="non-negative"):
+        RTCConfig(max_guidance_weight=-0.1)
