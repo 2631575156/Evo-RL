@@ -216,6 +216,11 @@ def _make_camera_configs(
     height: int,
     fps: int,
     flipped_local_cameras: set[str],
+    camera_auto_exposure: bool,
+    camera_exposure: float | None,
+    camera_gain: float | None,
+    camera_auto_white_balance: bool,
+    camera_white_balance: float | None,
 ) -> dict[str, Any]:
     configs = {}
     local_to_policy = {local_name: policy_name for policy_name, local_name in local_camera_map.items()}
@@ -248,6 +253,11 @@ def _make_camera_configs(
                 height=height,
                 fps=fps,
                 rotation=rotation,
+                auto_exposure=camera_auto_exposure,
+                exposure=camera_exposure,
+                gain=camera_gain,
+                auto_white_balance=camera_auto_white_balance,
+                white_balance=camera_white_balance,
             )
     missing = set(required_policy_camera_keys) - set(configs)
     if missing:
@@ -1217,6 +1227,11 @@ def main() -> None:
     parser.add_argument("--cam-width", type=int, default=640)
     parser.add_argument("--cam-height", type=int, default=480)
     parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--camera-auto-exposure", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--camera-exposure", type=float, default=None)
+    parser.add_argument("--camera-gain", type=float, default=None)
+    parser.add_argument("--camera-auto-white-balance", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--camera-white-balance", type=float, default=None)
     parser.add_argument("--flip-cameras", nargs="*", default=[])
     parser.add_argument("--list-cameras", action="store_true")
 
@@ -1282,6 +1297,11 @@ def main() -> None:
         height=args.cam_height,
         fps=args.fps,
         flipped_local_cameras=set(args.flip_cameras),
+        camera_auto_exposure=args.camera_auto_exposure,
+        camera_exposure=args.camera_exposure,
+        camera_gain=args.camera_gain,
+        camera_auto_white_balance=args.camera_auto_white_balance,
+        camera_white_balance=args.camera_white_balance,
     )
 
     robot = ARX5Follower(

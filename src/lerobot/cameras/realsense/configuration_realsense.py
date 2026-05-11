@@ -58,6 +58,11 @@ class RealSenseCameraConfig(CameraConfig):
     use_depth: bool = False
     rotation: Cv2Rotation = Cv2Rotation.NO_ROTATION
     warmup_s: int = 1
+    auto_exposure: bool = True
+    exposure: float | None = None
+    gain: float | None = None
+    auto_white_balance: bool = True
+    white_balance: float | None = None
 
     def __post_init__(self) -> None:
         self.color_mode = ColorMode(self.color_mode)

@@ -126,6 +126,11 @@ class RealSenseCamera(Camera):
         self.color_mode = config.color_mode
         self.use_depth = config.use_depth
         self.warmup_s = config.warmup_s
+        self.auto_exposure = config.auto_exposure
+        self.exposure = config.exposure
+        self.gain = config.gain
+        self.auto_white_balance = config.auto_white_balance
+        self.white_balance = config.white_balance
 
         self.rs_pipeline: rs.pipeline | None = None
         self.rs_profile: rs.pipeline_profile | None = None
@@ -186,6 +191,7 @@ class RealSenseCamera(Camera):
             ) from e
 
         self._configure_capture_settings()
+        self._configure_sensor_options()
         self._start_read_thread()
 
         # NOTE(Steven/Caroline): Enforcing at least one second of warmup as RS cameras need a bit of time before the first read. If we don't wait, the first read from the warmup will raise.
@@ -318,6 +324,36 @@ class RealSenseCamera(Camera):
             else:
                 self.width, self.height = actual_width, actual_height
                 self.capture_width, self.capture_height = actual_width, actual_height
+
+    @check_if_not_connected
+    def _configure_sensor_options(self) -> None:
+        if self.rs_profile is None:
+            raise RuntimeError(f"{self}: rs_profile must be initialized before use.")
+
+        device = self.rs_profile.get_device()
+        for sensor in device.query_sensors():
+            if sensor.supports(rs.option.enable_auto_exposure):
+                self._set_sensor_option(
+                    sensor, rs.option.enable_auto_exposure, 1.0 if self.auto_exposure else 0.0
+                )
+                if not self.auto_exposure and self.exposure is not None:
+                    self._set_sensor_option(sensor, rs.option.exposure, self.exposure)
+                if self.gain is not None:
+                    self._set_sensor_option(sensor, rs.option.gain, self.gain)
+            if sensor.supports(rs.option.enable_auto_white_balance):
+                self._set_sensor_option(
+                    sensor,
+                    rs.option.enable_auto_white_balance,
+                    1.0 if self.auto_white_balance else 0.0,
+                )
+                if not self.auto_white_balance and self.white_balance is not None:
+                    self._set_sensor_option(sensor, rs.option.white_balance, self.white_balance)
+
+    def _set_sensor_option(self, sensor: Any, option: Any, value: float) -> None:
+        try:
+            sensor.set_option(option, float(value))
+        except RuntimeError as exc:
+            logger.warning("%s failed to set RealSense option %s=%s: %s", self, option, value, exc)
 
     @check_if_not_connected
     def read_depth(self, timeout_ms: int = 200) -> NDArray[Any]:
