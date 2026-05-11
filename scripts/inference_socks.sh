@@ -16,18 +16,17 @@
 python -u -m lerobot.scripts.lerobot_arx5_dual_infer   \
 --task "Fold the socks together and place them on the edge of the desk"   \
 --policy-path  checkpoints/socks_short1400_v3/10k \
---policy-path  checkpoints/socks1400_v3/10k \
+--policy-path  checkpoints/socks3000_v0/16k/pretrained_model \
 --left-can-port can0 \
 --right-can-port can1 \
---cameras base:254522076820 left_wrist:352122270765 right_wrist:352122273179 \
---cam-width 424 --cam-height 240 \
+--cameras base:254322073516 left_wrist:352122273239 right_wrist:335122271555 \
+--cam-width 424 --cam-height 240  --fps 60 \
 --duration 0.05 \
---execution-horizon 25 \
+--execution-horizon 10 \
 --async \
 --raw-train-record-dir /home/user/workspace/datasets/RL/raw_socks1400_v3_auto_test \
---async \
 --async-rtc-d-init 4 \
---async-rtc-max-guidance-weight 2 \
+--async-rtc-max-guidance-weight 5 \
 2>&1 | grep -v "ARX方舟无限"
 # `--async` 支持与单臂类似的异步缓冲（不可与 `--acp-enable` 同时使用）
 ## --joint-traj-dir traj/joint_traj/ 

@@ -150,8 +150,9 @@ class RTCProcessor:
               right-padded with zeros to match ``T``.
             - Prefix weights are constructed via ``get_prefix_weights(inference_delay, execution_horizon, T)``
               and broadcast to ``(B, T, A)``.
-            - Guidance correction is computed via autograd using ``x1_t = x_t + time * v_t`` and
-              ``error = (prev_chunk_left_over - x1_t) * weights``.
+            - Guidance correction is computed via autograd using ``x1_t = x_t - time * v_t``
+              (matches PI05 flow where ``x_t = time * noise + (1 - time) * actions`` and ``v_t``
+              targets ``noise - actions``) and ``error = (prev_chunk_left_over - x1_t) * weights``.
             - The final guidance weight is clamped by ``max_guidance_weight`` from the config.
 
         Reference:

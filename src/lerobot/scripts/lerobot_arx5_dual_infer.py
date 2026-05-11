@@ -53,7 +53,6 @@ from lerobot.scripts.lerobot_arx5_infer import (
     LoopState,
     TrainRawEpisodeRecorder,
     _AsyncInferCtl,
-    _actions_dict_slice_to_prev_tensor,
     _chunk_tensor_to_action_dict_list,
     _clamp_d_used_for_chunk,
     _copy_observation_for_predict,
@@ -65,6 +64,7 @@ from lerobot.scripts.lerobot_arx5_infer import (
     _log_predicted_actions,
     _predict_action_chunk,
     _predict_pi05_action_chunk_rtc,
+    _prev_chunk_left_over_from_raw_tail,
     apply_pi05_rtc_for_inference,
 )
 from lerobot.scripts.recording_hil import (
@@ -1101,7 +1101,11 @@ def _dual_async_inference_worker(
             idx_before = ctl.idx
             prev_len = len(ctl.actions_cur)
             serial_at_predict = ctl.chunk_serial
-            a_prev_copy = [dict(action_row) for action_row in ctl.actions_cur[idx_before:]]
+            prev_tail_raw = (
+                ctl.chunk_cur_raw[idx_before:].clone()
+                if ctl.chunk_cur_raw is not None and idx_before < ctl.chunk_cur_raw.shape[0]
+                else None
+            )
 
         hist_max = max(ctl.rtc_delay_q) if ctl.rtc_delay_q else 0
         d_obs = max(hist_max, ctl.rtc_d_init)
@@ -1116,9 +1120,7 @@ def _dual_async_inference_worker(
                 horizon,
             )
         exec_hor_kw = _execution_horizon_kwarg(horizon=horizon, s_steps=idx_before, d_used=d_used)
-        prev_arg = _actions_dict_slice_to_prev_tensor(a_prev_copy, dataset_features)
-        if prev_arg is not None:
-            prev_arg = prev_arg.to(device=device, dtype=torch.float32)
+        prev_arg = _prev_chunk_left_over_from_raw_tail(prev_tail_raw, device)
         q_snapshot = list(ctl.rtc_delay_q)
         logger.info(
             "双臂 async worker：next_serial=%d s(idx_before)=%d d_used=%d exec_hor_kw=%d len_A_prev=%d Q_len=%d Q=%s",
@@ -1126,12 +1128,12 @@ def _dual_async_inference_worker(
             idx_before,
             d_used,
             exec_hor_kw,
-            len(a_prev_copy),
+            prev_tail_raw.shape[0] if prev_tail_raw is not None else 0,
             len(q_snapshot),
             q_snapshot,
         )
         _predict_t0 = time.perf_counter()
-        chunk_t = _predict_pi05_action_chunk_rtc(
+        chunk_t_post, chunk_t_raw = _predict_pi05_action_chunk_rtc(
             robot_observation=obs_snapshot,
             dataset_features=dataset_features,
             policy=policy,
@@ -1145,7 +1147,7 @@ def _dual_async_inference_worker(
             prev_chunk_left_over=prev_arg,
             execution_horizon=int(exec_hor_kw),
         )
-        actions = _chunk_tensor_to_action_dict_list(chunk_t, dataset_features)
+        actions = _chunk_tensor_to_action_dict_list(chunk_t_post, dataset_features)
         predict_wall_s = time.perf_counter() - _predict_t0
         logger.info("双臂 async worker：predict_wall_s=%.4f", predict_wall_s)
         if stop_event.is_set():
@@ -1178,6 +1180,7 @@ def _dual_async_inference_worker(
                 break
             ctl.chunk_serial += 1
             ctl.actions_cur = actions
+            ctl.chunk_cur_raw = chunk_t_raw.squeeze(0).detach().cpu().to(dtype=torch.float32)
             ctl.idx = k
             ctl.rtc_delay_q.append(k)
             tail_left = prev_len - idx_at_merge
@@ -1928,23 +1931,21 @@ def main() -> None:
                 _bootstrap_predict_t0 = time.perf_counter()
                 _H_rtc = int(policy_cfg.chunk_size)
                 _boot_eh = _execution_horizon_kwarg(horizon=_H_rtc, s_steps=0, d_used=0)
-                bootstrap_act = _chunk_tensor_to_action_dict_list(
-                    _predict_pi05_action_chunk_rtc(
-                        robot_observation=bootstrap_obs,
-                        dataset_features=dataset_features,
-                        policy=policy,
-                        preprocessor=preprocessor,
-                        postprocessor=postprocessor,
-                        device=device,
-                        task=args.task,
-                        robot_type="arx5_dual",
-                        use_amp=policy_cfg.use_amp,
-                        inference_delay=0,
-                        prev_chunk_left_over=None,
-                        execution_horizon=_boot_eh,
-                    ),
-                    dataset_features,
+                bootstrap_post, bootstrap_raw = _predict_pi05_action_chunk_rtc(
+                    robot_observation=bootstrap_obs,
+                    dataset_features=dataset_features,
+                    policy=policy,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    device=device,
+                    task=args.task,
+                    robot_type="arx5_dual",
+                    use_amp=policy_cfg.use_amp,
+                    inference_delay=0,
+                    prev_chunk_left_over=None,
+                    execution_horizon=_boot_eh,
                 )
+                bootstrap_act = _chunk_tensor_to_action_dict_list(bootstrap_post, dataset_features)
                 logger.info(
                     "双臂 async bootstrap：predict_wall_s=%.4f",
                     time.perf_counter() - _bootstrap_predict_t0,
@@ -1957,6 +1958,7 @@ def main() -> None:
                     )
                     sys.exit(1)
                 infer_ctl.actions_cur = bootstrap_act
+                infer_ctl.chunk_cur_raw = bootstrap_raw.squeeze(0).detach().cpu().to(dtype=torch.float32)
                 infer_ctl.idx = 0
                 infer_ctl.chunk_serial = 1
                 infer_ctl.obs_cur = bootstrap_obs
@@ -2000,6 +2002,7 @@ def main() -> None:
                 infer_worker_thr.start()
             else:
                 infer_ctl.actions_cur = []
+                infer_ctl.chunk_cur_raw = None
                 infer_ctl.idx = 0
                 infer_ctl.chunk_serial = 0
                 infer_ctl.obs_cur = {}
@@ -2091,23 +2094,21 @@ def main() -> None:
                         _r_bootstrap_predict_t0 = time.perf_counter()
                         _H_rb = int(policy_cfg.chunk_size)
                         _rb_eh = _execution_horizon_kwarg(horizon=_H_rb, s_steps=0, d_used=0)
-                        acts_rb = _chunk_tensor_to_action_dict_list(
-                            _predict_pi05_action_chunk_rtc(
-                                robot_observation=obs_rb,
-                                dataset_features=dataset_features,
-                                policy=policy,
-                                preprocessor=preprocessor,
-                                postprocessor=postprocessor,
-                                device=device,
-                                task=args.task,
-                                robot_type="arx5_dual",
-                                use_amp=policy_cfg.use_amp,
-                                inference_delay=0,
-                                prev_chunk_left_over=None,
-                                execution_horizon=_rb_eh,
-                            ),
-                            dataset_features,
+                        rb_post, rb_raw = _predict_pi05_action_chunk_rtc(
+                            robot_observation=obs_rb,
+                            dataset_features=dataset_features,
+                            policy=policy,
+                            preprocessor=preprocessor,
+                            postprocessor=postprocessor,
+                            device=device,
+                            task=args.task,
+                            robot_type="arx5_dual",
+                            use_amp=policy_cfg.use_amp,
+                            inference_delay=0,
+                            prev_chunk_left_over=None,
+                            execution_horizon=_rb_eh,
                         )
+                        acts_rb = _chunk_tensor_to_action_dict_list(rb_post, dataset_features)
                         logger.info(
                             "双臂 async [R] bootstrap：predict_wall_s=%.4f",
                             time.perf_counter() - _r_bootstrap_predict_t0,
@@ -2136,6 +2137,7 @@ def main() -> None:
                             logger.info("双臂 async：[R] bootstrap chunk %d 已保存至 %s", ri_rb, rb_dir)
                         with infer_ctl.lock:
                             infer_ctl.actions_cur = acts_rb
+                            infer_ctl.chunk_cur_raw = rb_raw.squeeze(0).detach().cpu().to(dtype=torch.float32)
                             infer_ctl.idx = 0
                             infer_ctl.chunk_serial = 1
                             infer_ctl.obs_cur = obs_rb
