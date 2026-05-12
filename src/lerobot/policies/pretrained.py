@@ -19,7 +19,7 @@ import os
 from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TypedDict, TypeVar
+from typing import Any, TypedDict, TypeVar
 
 import packaging
 import safetensors
@@ -174,7 +174,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
 
     # TODO(aliberts, rcadene): split into 'forward' and 'compute_loss'?
     @abc.abstractmethod
-    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict | None]:
+    def forward(self, batch: dict[str, Tensor], **kwargs: Any) -> tuple[Tensor, dict | None]:
         """_summary_
 
         Args:
