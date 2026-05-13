@@ -182,3 +182,4 @@ AGENTS.md
 checkpoints/
 inference_records/
 outputs*
+traj/
