@@ -54,6 +54,7 @@ from lerobot.scripts.lerobot_arx5_infer import (
     _list_realsense_cameras,
     _load_policy_bundle,
     _log_predicted_actions,
+    _predict_action_chunk,
 )
 from lerobot.scripts.recording_hil import (
     ACPInferenceConfig,
@@ -73,7 +74,10 @@ DEFAULT_POLICY_PATH = "lerobot/pi05_bimanual"
 DEFAULT_LEFT_CAN_PORT = "can0"
 DEFAULT_RIGHT_CAN_PORT = "can1"
 DEFAULT_STATS_PATH = files("lerobot.robots.arx5_follower").joinpath("pi05_arx5_default_stats.json")
-# Hardware / dataset convention: gripper.pos is clipped to [gripper_min, gripper_max]; the upper bound is fully open.
+# Hardware / dataset convention: gripper.pos is clipped to [gripper_min, gripper_max].
+ARX5_GRIPPER_FULLY_CLOSED = float(
+    next(f.default for f in dataclasses.fields(ARX5FollowerConfigBase) if f.name == "gripper_min")
+)
 ARX5_GRIPPER_FULLY_OPEN = float(
     next(f.default for f in dataclasses.fields(ARX5FollowerConfigBase) if f.name == "gripper_max")
 )
@@ -211,6 +215,111 @@ class JointTrajectoryRecorder:
     def save(self) -> Path:
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         output_path = self.output_dir / f"joint_traj_{timestamp}.json"
+        payload = {
+            "num_samples": len(self._samples),
+            "samples": self._samples,
+        }
+        output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return output_path
+
+
+class JointVelocityRecorder:
+    """Record dual-arm joint velocities (SDK + finite-difference) with chunk metadata.
+
+    Each sample carries the action-chunk index and the in-chunk step offset, plus a
+    ``source`` tag describing whether the executed command came directly from policy
+    inference (``policy``), was modified by the safe-mode joint-step clip
+    (``policy_safe_clipped``), or originated outside the policy chunk
+    (``non_inference``).
+    """
+
+    def __init__(self, output_dir: Path):
+        self.output_dir = output_dir.expanduser().resolve()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._start_time = time.perf_counter()
+        self._samples: list[dict[str, Any]] = []
+        self._enabled = False
+        self._prev_pos: dict[str, list[float]] | None = None
+        self._prev_t: float | None = None
+
+    def start(self) -> None:
+        self._enabled = True
+        self._start_time = time.perf_counter()
+        self._prev_pos = None
+        self._prev_t = None
+
+    def stop(self) -> None:
+        self._enabled = False
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def num_samples(self) -> int:
+        return len(self._samples)
+
+    def record(
+        self,
+        *,
+        step_index: int,
+        chunk_index: int | None,
+        step_in_chunk: int | None,
+        source: str,
+        left_arm: ARX5ArmClient,
+        right_arm: ARX5ArmClient,
+        left_cmd: list[float] | None = None,
+        right_cmd: list[float] | None = None,
+    ) -> None:
+        if not self._enabled:
+            return
+        now = time.perf_counter()
+        left_pos = [float(v) for v in left_arm.get_state()[:7]]
+        right_pos = [float(v) for v in right_arm.get_state()[:7]]
+        left_vel_sdk = [float(v) for v in left_arm.get_joint_velocities()[:6]]
+        right_vel_sdk = [float(v) for v in right_arm.get_joint_velocities()[:6]]
+        if self._prev_pos is None or self._prev_t is None:
+            left_vel_diff = [float("nan")] * 7
+            right_vel_diff = [float("nan")] * 7
+        else:
+            dt = max(1e-6, now - self._prev_t)
+            left_vel_diff = [
+                (cur - prev) / dt for cur, prev in zip(left_pos, self._prev_pos["left"], strict=False)
+            ]
+            right_vel_diff = [
+                (cur - prev) / dt for cur, prev in zip(right_pos, self._prev_pos["right"], strict=False)
+            ]
+        self._prev_pos = {"left": list(left_pos), "right": list(right_pos)}
+        self._prev_t = now
+
+        def _cmd_or_nan(cmd: list[float] | None) -> list[float]:
+            if cmd is None:
+                return [float("nan")] * 7
+            padded = [float(v) for v in cmd[:7]]
+            if len(padded) < 7:
+                padded.extend([float("nan")] * (7 - len(padded)))
+            return padded
+
+        sample = {
+            "step_index": int(step_index),
+            "t_rel_s": float(now - self._start_time),
+            "chunk_index": int(chunk_index) if chunk_index is not None else -1,
+            "step_in_chunk": int(step_in_chunk) if step_in_chunk is not None else -1,
+            "source": str(source),
+            "left_pos": left_pos,
+            "right_pos": right_pos,
+            "left_cmd": _cmd_or_nan(left_cmd),
+            "right_cmd": _cmd_or_nan(right_cmd),
+            "left_vel_sdk": left_vel_sdk,
+            "right_vel_sdk": right_vel_sdk,
+            "left_vel_diff": left_vel_diff,
+            "right_vel_diff": right_vel_diff,
+        }
+        self._samples.append(sample)
+
+    def save(self) -> Path:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = self.output_dir / f"joint_vel_{timestamp}.json"
         payload = {
             "num_samples": len(self._samples),
             "samples": self._samples,
@@ -418,7 +527,7 @@ def _log_keyboard_help(safe_mode: bool) -> None:
     base_message = (
         "键盘：[Space] 急停| [H] 回零 | [M] 前往记录位姿 | [V] VR 遥操作（VR 内按 [X] 退出） | "
         "[S] 开始录制 | [R] 执行推理 | [D] 结束录制 | [Q] 退出 | "
-        "[O] open grippers (when stopped) | [B] teach | [N] record pose"
+        "[O] open grippers (when stopped) | [P] close grippers (when stopped) | [B] teach | [N] record pose"
     )
     if safe_mode:
         base_message += " | [I] 下一段 chunk"
@@ -436,6 +545,7 @@ def _run_keyboard_command(
     recorder: TrainRawEpisodeRecorder | None = None,
     end_traj_recorder: EndEffectorTrajectoryRecorder | None = None,
     joint_traj_recorder: JointTrajectoryRecorder | None = None,
+    joint_vel_recorder: JointVelocityRecorder | None = None,
 ) -> tuple[LoopState, bool, bool, bool]:
     """Returns (state, request_next_chunk, running, vr_teleop_requested)."""
     if recorder is not None and recorder.handle_success_label_hotkey(key or ""):
@@ -494,6 +604,9 @@ def _run_keyboard_command(
         if joint_traj_recorder is not None and joint_traj_recorder.enabled:
             joint_traj_recorder.stop()
             logger.info("已停止关节轨迹记录（Space）。")
+        if joint_vel_recorder is not None and joint_vel_recorder.enabled:
+            joint_vel_recorder.stop()
+            logger.info("已停止关节速度记录（Space）。")
         logger.info("急停：已保持当前姿态。")
         return LoopState.STOPPED, False, True, False
     if key == "q":
@@ -511,6 +624,18 @@ def _run_keyboard_command(
             pose = arm.get_state()
             arm.send_joint([float(pose[i]) for i in range(6)] + [ARX5_GRIPPER_FULLY_OPEN])
         logger.info("已张开双臂夹爪（O）。")
+        return state, request_next_chunk, True, False
+
+    if key == "p":
+        if state != LoopState.STOPPED:
+            logger.warning(
+                "**********[P] 已忽略：仅在停止状态下可闭合夹爪；请先按 [Space] 急停。**********"
+            )
+            return state, request_next_chunk, True, False
+        for arm in (left_arm, right_arm):
+            pose = arm.get_state()
+            arm.send_joint([float(pose[i]) for i in range(6)] + [ARX5_GRIPPER_FULLY_CLOSED])
+        logger.info("已闭合双臂夹爪（P）。")
         return state, request_next_chunk, True, False
 
     if state == LoopState.STOPPED:
@@ -539,6 +664,9 @@ def _run_keyboard_command(
             if joint_traj_recorder is not None and not joint_traj_recorder.enabled:
                 joint_traj_recorder.start()
                 logger.info("已开始关节轨迹记录（R）。")
+            if joint_vel_recorder is not None and not joint_vel_recorder.enabled:
+                joint_vel_recorder.start()
+                logger.info("已开始关节速度记录（R）。")
             left_arm.hold_position()
             right_arm.hold_position()
             time.sleep(0.1)
@@ -755,20 +883,6 @@ def _predict_action_chunk_with_acp(
         )
 
     conditional_task = build_acp_tagged_task(task, is_positive=True)
-    if not acp_inference.use_cfg:
-        return _predict_action_chunk(
-            robot_observation=robot_observation,
-            dataset_features=dataset_features,
-            policy=policy,
-            preprocessor=preprocessor,
-            postprocessor=postprocessor,
-            device=device,
-            task=conditional_task,
-            robot_type=robot_type,
-            execution_horizon=execution_horizon,
-            use_amp=use_amp,
-        )
-
     if cond_runtime_state is None or uncond_runtime_state is None:
         raise ValueError("ACP CFG inference requires cond/uncond runtime states.")
 
@@ -813,7 +927,7 @@ def _refresh_acp_runtime_states(
     cond_runtime_state: dict[str, Any] | None,
     uncond_runtime_state: dict[str, Any] | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    if not (acp_inference.enable and acp_inference.use_cfg):
+    if not acp_inference.enable:
         return None, None
 
     latest_state = _capture_policy_runtime_state(policy)
@@ -843,10 +957,17 @@ def _execute_dual_chunk(
     recorder: TrainRawEpisodeRecorder | None = None,
     end_traj_recorder: EndEffectorTrajectoryRecorder | None = None,
     joint_traj_recorder: JointTrajectoryRecorder | None = None,
-) -> tuple[LoopState, bool, bool]:
+    joint_vel_recorder: JointVelocityRecorder | None = None,
+    chunk_index: int = -1,
+    clipped_mask: list[bool] | None = None,
+    global_step_start: int = 0,
+) -> tuple[LoopState, bool, bool, int]:
     state = LoopState.RUNNING
     request_next_chunk = not safe_mode
     running = True
+    global_step = int(global_step_start)
+    if clipped_mask is None:
+        clipped_mask = [False] * len(actions)
     for index, action in enumerate(actions):
         step_start = time.perf_counter()
         if keyboard is not None:
@@ -861,6 +982,7 @@ def _execute_dual_chunk(
                 recorder=recorder,
                 end_traj_recorder=end_traj_recorder,
                 joint_traj_recorder=joint_traj_recorder,
+                joint_vel_recorder=joint_vel_recorder,
             )
             if state != LoopState.RUNNING or not running:
                 break
@@ -887,6 +1009,24 @@ def _execute_dual_chunk(
                 left_arm=left_arm,
                 right_arm=right_arm,
             )
+        if joint_vel_recorder is not None:
+            source = (
+                "policy_safe_clipped"
+                if index < len(clipped_mask) and clipped_mask[index]
+                else "policy"
+            )
+            joint_vel_recorder.record(
+                step_index=global_step,
+                chunk_index=chunk_index,
+                step_in_chunk=index,
+                source=source,
+                left_arm=left_arm,
+                right_arm=right_arm,
+                left_cmd=left_joint,
+                right_cmd=right_joint,
+            )
+            global_step += 1
+
 
         if recorder is not None and recorder.recording_active and observation_for_step is not None:
             recorder.record_policy_step(action_dict=action, observation=observation_for_step)
@@ -904,7 +1044,7 @@ def _execute_dual_chunk(
 
     if recorder is not None:
         recorder.finish_active_segment()
-    return state, request_next_chunk, running
+    return state, request_next_chunk, running, global_step
 
 
 def _run_vr_teleop_session(
@@ -1217,33 +1357,14 @@ def main() -> None:
         "--acp-enable",
         dest="acp_enable",
         action="store_true",
-        default=True,
-        help="Enable ACP-tagged inference.",
-    )
-    parser.add_argument(
-        "--acp-disable",
-        dest="acp_enable",
-        action="store_false",
-        help="Disable ACP-tagged inference.",
-    )
-    parser.add_argument(
-        "--acp-use-cfg",
-        dest="acp_use_cfg",
-        action="store_true",
-        default=True,
-        help="Run both ACP-tagged and untagged branches and combine them with CFG.",
-    )
-    parser.add_argument(
-        "--acp-no-cfg",
-        dest="acp_use_cfg",
-        action="store_false",
-        help="Use ACP-tagged branch only without CFG blending.",
+        default=False,
+        help="Enable ACP-tagged CFG inference (default off). When enabled, combine ACP-tagged and untagged branches.",
     )
     parser.add_argument(
         "--acp-cfg-beta",
         type=float,
-        default=1.0,
-        help="CFG strength used when --acp-use-cfg is enabled.",
+        default=1.2,
+        help="CFG strength when --acp-enable is active.",
     )
     parser.add_argument(
         "--stats-path",
@@ -1326,6 +1447,15 @@ def main() -> None:
         help="If set, record and save commanded+actual dual-arm joint trajectories as JSON. Press [R] to start and [Space] to stop.",
     )
     parser.add_argument(
+        "--joint-vel-dir",
+        type=Path,
+        default=None,
+        help=(
+            "If set, record dual-arm joint velocities (SDK 6-DoF + finite-difference 7-DoF) "
+            "with action-chunk metadata as JSON. Press [R] to start and [Space] to stop."
+        ),
+    )
+    parser.add_argument(
         "--raw-train-record-dir",
         type=Path,
         default=None,
@@ -1346,8 +1476,6 @@ def main() -> None:
         parser.error("--execution-horizon 必须为正数。")
     if args.safe_mode and args.no_keyboard:
         parser.error("安全模式需要键盘控制。")
-    if args.acp_use_cfg and not args.acp_enable:
-        parser.error("--acp-use-cfg 需要同时启用 --acp-enable。")
     if args.acp_cfg_beta < 0:
         parser.error("--acp-cfg-beta 必须为非负数。")
 
@@ -1426,11 +1554,14 @@ def main() -> None:
     joint_traj_recorder: JointTrajectoryRecorder | None = None
     if args.joint_traj_dir is not None:
         joint_traj_recorder = JointTrajectoryRecorder(args.joint_traj_dir)
+    joint_vel_recorder: JointVelocityRecorder | None = None
+    if args.joint_vel_dir is not None:
+        joint_vel_recorder = JointVelocityRecorder(args.joint_vel_dir)
 
     execution_horizon = args.execution_horizon or int(policy_cfg.n_action_steps)
     acp_inference = ACPInferenceConfig(
         enable=bool(args.acp_enable),
-        use_cfg=bool(args.acp_use_cfg),
+        use_cfg=bool(args.acp_enable),
         cfg_beta=float(args.acp_cfg_beta),
     )
     cond_policy_runtime_state: dict[str, Any] | None = None
@@ -1441,6 +1572,8 @@ def main() -> None:
     round_index = _discover_next_round_index(args.record_dir) if args.record_dir is not None else 0
     running = True
     camera_failure: Exception | None = None
+    chunk_index = 0
+    joint_vel_global_step = 0
 
     try:
         logger.info("Connecting cameras.")
@@ -1478,12 +1611,15 @@ def main() -> None:
         policy.reset()
         preprocessor.reset()
         postprocessor.reset()
-        cond_policy_runtime_state, uncond_policy_runtime_state = _refresh_acp_runtime_states(
-            policy=policy,
-            acp_inference=acp_inference,
-            cond_runtime_state=cond_policy_runtime_state,
-            uncond_runtime_state=uncond_policy_runtime_state,
-        )
+        if args.acp_enable:
+            cond_policy_runtime_state, uncond_policy_runtime_state = _refresh_acp_runtime_states(
+                policy=policy,
+                acp_inference=acp_inference,
+                cond_runtime_state=cond_policy_runtime_state,
+                uncond_runtime_state=uncond_policy_runtime_state,
+            )
+        else:
+            cond_policy_runtime_state, uncond_policy_runtime_state = None, None
 
         while running:
             if keyboard is not None:
@@ -1499,6 +1635,7 @@ def main() -> None:
                     recorder=raw_recorder,
                     end_traj_recorder=end_traj_recorder,
                     joint_traj_recorder=joint_traj_recorder,
+                    joint_vel_recorder=joint_vel_recorder,
                 )
                 if vr_req:
                     left_arm, right_arm = _run_vr_teleop_session(
@@ -1514,12 +1651,15 @@ def main() -> None:
                     policy.reset()
                     preprocessor.reset()
                     postprocessor.reset()
-                    cond_policy_runtime_state, uncond_policy_runtime_state = _refresh_acp_runtime_states(
-                        policy=policy,
-                        acp_inference=acp_inference,
-                        cond_runtime_state=cond_policy_runtime_state,
-                        uncond_runtime_state=uncond_policy_runtime_state,
-                    )
+                    if args.acp_enable:
+                        cond_policy_runtime_state, uncond_policy_runtime_state = _refresh_acp_runtime_states(
+                            policy=policy,
+                            acp_inference=acp_inference,
+                            cond_runtime_state=cond_policy_runtime_state,
+                            uncond_runtime_state=uncond_policy_runtime_state,
+                        )
+                    else:
+                        cond_policy_runtime_state, uncond_policy_runtime_state = None, None
                     state = LoopState.STOPPED
                     request_next_chunk = False if args.safe_mode else True
                     continue
@@ -1527,12 +1667,15 @@ def main() -> None:
                     policy.reset()
                     preprocessor.reset()
                     postprocessor.reset()
-                    cond_policy_runtime_state, uncond_policy_runtime_state = _refresh_acp_runtime_states(
-                        policy=policy,
-                        acp_inference=acp_inference,
-                        cond_runtime_state=cond_policy_runtime_state,
-                        uncond_runtime_state=uncond_policy_runtime_state,
-                    )
+                    if args.acp_enable:
+                        cond_policy_runtime_state, uncond_policy_runtime_state = _refresh_acp_runtime_states(
+                            policy=policy,
+                            acp_inference=acp_inference,
+                            cond_runtime_state=cond_policy_runtime_state,
+                            uncond_runtime_state=uncond_policy_runtime_state,
+                        )
+                    else:
+                        cond_policy_runtime_state, uncond_policy_runtime_state = None, None
             if not running:
                 break
             if state != LoopState.RUNNING:
@@ -1572,11 +1715,18 @@ def main() -> None:
             logger.info("同步推理耗时：%.4fs", sync_infer_elapsed)
             current_state = [float(observation[key]) for key in STATE_KEYS]
             if args.safe_mode:
+                actions_pre_clip = actions
                 actions = _clip_safe_actions(
-                    actions,
+                    actions_pre_clip,
                     current_state=current_state,
                     max_joint_step=args.max_joint_step,
                 )
+                clipped_mask = [
+                    any(abs(float(pre[key]) - float(post[key])) > 1e-12 for key in STATE_KEYS)
+                    for pre, post in zip(actions_pre_clip, actions, strict=False)
+                ]
+            else:
+                clipped_mask = [False] * len(actions)
             if not actions:
                 logger.warning("**********策略未返回动作，正在重试。**********")
                 time.sleep(0.1)
@@ -1612,7 +1762,8 @@ def main() -> None:
             if raw_recorder is not None and raw_recorder.recording_active:
                 raw_recorder.start_policy_segment()
 
-            state, request_next_chunk, running = _execute_dual_chunk(
+            chunk_index += 1
+            state, request_next_chunk, running, joint_vel_global_step = _execute_dual_chunk(
                 left_arm=left_arm,
                 right_arm=right_arm,
                 cameras=cameras,
@@ -1623,6 +1774,10 @@ def main() -> None:
                 recorder=raw_recorder,
                 end_traj_recorder=end_traj_recorder,
                 joint_traj_recorder=joint_traj_recorder,
+                joint_vel_recorder=joint_vel_recorder,
+                chunk_index=chunk_index,
+                clipped_mask=clipped_mask,
+                global_step_start=joint_vel_global_step,
             )
             if args.safe_mode and state == LoopState.RUNNING:
                 logger.info("安全模式：请按 [I] 获取下一段 chunk。")
@@ -1656,6 +1811,12 @@ def main() -> None:
                 logger.info("Saved joint trajectory to %s", output_path)
             except Exception:
                 logger.exception("Failed to save joint trajectory.")
+        if joint_vel_recorder is not None and joint_vel_recorder.num_samples > 0:
+            try:
+                output_path = joint_vel_recorder.save()
+                logger.info("Saved joint velocity trajectory to %s", output_path)
+            except Exception:
+                logger.exception("Failed to save joint velocity trajectory.")
         if camera_failure is not None:
             logger.error("因相机故障终止推理：%s", camera_failure)
 
