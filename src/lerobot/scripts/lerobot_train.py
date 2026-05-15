@@ -17,6 +17,7 @@ import dataclasses
 import logging
 import time
 from contextlib import nullcontext
+from datetime import timedelta
 from pprint import pformat
 from typing import Any
 
@@ -178,15 +179,20 @@ def train(
     # We set step_scheduler_with_optimizer=False to prevent accelerate from adjusting the lr_scheduler steps based on the num_processes
     # We set find_unused_parameters=True to handle models with conditional computation
     if accelerator is None:
-        from accelerate.utils import DistributedDataParallelKwargs
+        from accelerate.utils import DistributedDataParallelKwargs, InitProcessGroupKwargs
 
         ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+        kwargs_handlers: list[Any] = [ddp_kwargs]
+        if cfg.distributed_timeout_sec is not None:
+            kwargs_handlers.append(
+                InitProcessGroupKwargs(timeout=timedelta(seconds=cfg.distributed_timeout_sec))
+            )
         # Accelerate auto-detects the device based on the available hardware and ignores the policy.device setting.
         # Force the device to be CPU when policy.device is set to CPU.
         force_cpu = cfg.policy.device == "cpu"
         accelerator = Accelerator(
             step_scheduler_with_optimizer=False,
-            kwargs_handlers=[ddp_kwargs],
+            kwargs_handlers=kwargs_handlers,
             cpu=force_cpu,
         )
 
@@ -195,6 +201,11 @@ def train(
     # Determine if this is the main process (for logging and checkpointing)
     # When using accelerate, only the main process should log to avoid duplicate outputs
     is_main_process = accelerator.is_main_process
+    if is_main_process and cfg.distributed_timeout_sec is not None:
+        logging.info(
+            "Distributed process-group timeout set to %ds (via InitProcessGroupKwargs).",
+            cfg.distributed_timeout_sec,
+        )
 
     # Only log on main process
     if is_main_process:

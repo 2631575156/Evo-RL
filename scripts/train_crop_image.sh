@@ -1,0 +1,24 @@
+accelerate launch \
+  --mixed_precision=bf16 \
+  -m lerobot.scripts.lerobot_train \
+  --dataset.use_imagenet_stats=false \
+  --policy.type=pi05 \
+  --policy.pretrained_path=lerobot/pi05_base \
+  --steps=20000 \
+  --batch_size=32 \
+  --policy.dtype=bfloat16 \
+  --policy.gradient_checkpointing=true \
+  --policy.device=cuda \
+  --policy.push_to_hub=false \
+  --wandb.enable=true \
+  --wandb.disable_artifact=true \
+  --save_freq=5000 \
+  --job_name=pi05_arx5_train \
+  --dataset.repo_id=noetix/arx5_subset \
+  --dataset.root=/mnt/data/dataset/noetix/arx5_subset \
+  --dataset.crop_image=true \
+  --dataset.crop_x=0 \
+  --dataset.crop_y=0 \
+  --dataset.crop_w=320 \
+  --dataset.crop_h=240 \
+  --output_dir=./outputs/ 

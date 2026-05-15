@@ -60,6 +60,10 @@ class TrainPipelineConfig(HubMixin):
     seed: int | None = 1000
     # Number of workers for the dataloader.
     num_workers: int = 4
+    # When set (seconds), passed to `torch.distributed.init_process_group` via Accelerate's
+    # `InitProcessGroupKwargs`. Helps avoid TCPStore / barrier timeouts (often ~600s) when rank 0
+    # spends a long time in dataset setup. Omit to use Accelerate / PyTorch defaults.
+    distributed_timeout_sec: int | None = None
     batch_size: int = 8
     steps: int = 100_000
     eval_freq: int = 20_000
@@ -120,6 +124,9 @@ class TrainPipelineConfig(HubMixin):
             )
 
         self.dataset.validate()
+
+        if self.distributed_timeout_sec is not None and self.distributed_timeout_sec <= 0:
+            raise ValueError("'distributed_timeout_sec' must be positive when set.")
 
         if not self.job_name:
             if self.env is None:
