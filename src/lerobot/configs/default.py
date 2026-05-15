@@ -35,6 +35,35 @@ class DatasetConfig:
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_codec)
     streaming: bool = False
+    # Optional fixed crop in decoded pixel space (same ROI box), applied before augmentations.
+    # Which streams receive the crop is controlled by `crop_camera_select`.
+    crop_image: bool = False
+    crop_x: int = 0
+    crop_y: int = 0
+    crop_w: int | None = None
+    crop_h: int | None = None
+    # Comma-separated camera key suffixes (last segment, e.g. "base" for "observation.images.base"),
+    # or the literal "all" for every camera. Default: only the base view is cropped.
+    crop_camera_select: str = "base"
+
+    def validate(self) -> None:
+        if not self.crop_image:
+            return
+        if self.crop_w is None or self.crop_h is None:
+            raise ValueError(
+                "'dataset.crop_w' and 'dataset.crop_h' must be set when 'dataset.crop_image=true'."
+            )
+        if self.crop_w <= 0 or self.crop_h <= 0:
+            raise ValueError("'dataset.crop_w' and 'dataset.crop_h' must be positive integers.")
+        if self.crop_x < 0 or self.crop_y < 0:
+            raise ValueError("'dataset.crop_x' and 'dataset.crop_y' must be non-negative.")
+        sel = self.crop_camera_select.strip()
+        if not sel:
+            raise ValueError("'dataset.crop_camera_select' must be non-empty when 'dataset.crop_image=true'.")
+        if sel.lower() != "all":
+            for tok in sel.split(","):
+                if not tok.strip():
+                    raise ValueError("'dataset.crop_camera_select' contains an empty token.")
 
 
 @dataclass

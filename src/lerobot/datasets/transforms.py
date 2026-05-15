@@ -258,3 +258,147 @@ class ImageTransforms(Transform):
 
     def forward(self, *inputs: Any) -> Any:
         return self.tf(*inputs)
+
+
+def resolve_crop_camera_keys(camera_keys: list[str], select: str) -> frozenset[str]:
+    """Resolve which feature keys receive the fixed spatial crop.
+
+    ``select`` is either the literal ``all`` (case-insensitive) or a comma-separated list of
+    tokens. Each token matches either a full key in ``camera_keys`` or the unique last segment
+    suffix (e.g. ``base`` for ``observation.images.base``).
+    """
+    s = select.strip()
+    if s.lower() == "all":
+        return frozenset(camera_keys)
+    parts = [p.strip() for p in s.split(",")]
+    if not parts or any(not p for p in parts):
+        raise ValueError("'crop_camera_select' must be non-empty and must not contain empty tokens.")
+    resolved: set[str] = set()
+    for p in parts:
+        if p in camera_keys:
+            resolved.add(p)
+            continue
+        matches = [k for k in camera_keys if k.rsplit(".", 1)[-1] == p]
+        if len(matches) == 0:
+            suffixes = sorted({k.rsplit(".", 1)[-1] for k in camera_keys})
+            raise ValueError(
+                f"No camera matches crop_camera_select token {p!r}. "
+                f"Known keys: {camera_keys}. Suffixes: {suffixes}"
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous crop_camera_select token {p!r}; matches more than one key: {matches}"
+            )
+        resolved.add(matches[0])
+    return frozenset(resolved)
+
+
+def _spatial_hw_for_crop(inpt: Any) -> tuple[int, int]:
+    """Return (height, width) for a single PIL image or rank-3 tensor (CHW or HWC)."""
+    from PIL import Image as PILImage
+
+    if isinstance(inpt, PILImage.Image):
+        return inpt.height, inpt.width
+    if isinstance(inpt, torch.Tensor):
+        if inpt.dim() != 3:
+            raise ValueError(f"Expected rank-3 image tensor, got shape={tuple(inpt.shape)}")
+        if inpt.shape[0] in (1, 3, 4):
+            return int(inpt.shape[1]), int(inpt.shape[2])
+        if inpt.shape[-1] in (1, 3, 4):
+            return int(inpt.shape[0]), int(inpt.shape[1])
+    raise TypeError(f"Unsupported image type for crop: {type(inpt)}")
+
+
+class FixedSpatialCrop:
+    """Fixed ROI in decoded pixel space; the same box is applied to each selected camera stream."""
+
+    def __init__(self, top: int, left: int, height: int, width: int) -> None:
+        self.top = int(top)
+        self.left = int(left)
+        self.height = int(height)
+        self.width = int(width)
+
+    def __call__(self, inpt: Any) -> Any:
+        h, w = _spatial_hw_for_crop(inpt)
+        if self.left + self.width > w or self.top + self.height > h:
+            raise ValueError(
+                f"Crop box (left={self.left}, top={self.top}, width={self.width}, height={self.height}) "
+                f"exceeds image bounds (height={h}, width={w})."
+            )
+        return F.crop(inpt, self.top, self.left, self.height, self.width)
+
+
+class CropThenAugment:
+    """Pickle-friendly pipeline: optional `FixedSpatialCrop` then `ImageTransforms`.
+
+    Use `apply_image(cam_key, img)` so the crop can be applied only to selected camera streams.
+    `__call__(img)` applies crop only when it applies to every camera (global) or when crop is off;
+    otherwise only augmentations run (camera unknown).
+    """
+
+    __slots__ = ("crop", "aug", "crop_target_keys", "crop_applies_globally")
+
+    def __init__(
+        self,
+        crop: FixedSpatialCrop | None,
+        aug: ImageTransforms,
+        crop_target_keys: frozenset[str] | None = None,
+        crop_applies_globally: bool = True,
+    ) -> None:
+        self.crop = crop
+        self.aug = aug
+        self.crop_target_keys = crop_target_keys if crop_target_keys is not None else frozenset()
+        self.crop_applies_globally = crop_applies_globally
+
+    def apply_image(self, cam_key: str, img: Any) -> Any:
+        if self.crop is not None and cam_key in self.crop_target_keys:
+            img = self.crop(img)
+        return self.aug(img)
+
+    def __call__(self, img: Any) -> Any:
+        if self.crop is not None and self.crop_applies_globally:
+            img = self.crop(img)
+        return self.aug(img)
+
+
+def build_dataset_image_transform(
+    dataset_cfg: Any, camera_keys: list[str] | None = None
+) -> Any | None:
+    """Chain optional fixed crop (decoded image space) then configured ImageTransforms.
+
+    When ``crop_image`` is true, ``camera_keys`` (from dataset metadata) is required.
+
+    Returns ``None`` when neither crop nor augmentations are enabled.
+    """
+    use_crop = bool(getattr(dataset_cfg, "crop_image", False))
+    aug = ImageTransforms(dataset_cfg.image_transforms)
+    if not use_crop and not dataset_cfg.image_transforms.enable:
+        return None
+    crop_tf = None
+    crop_target_keys: frozenset[str] = frozenset()
+    crop_applies_globally = True
+    if use_crop:
+        if camera_keys is None:
+            raise ValueError(
+                "'camera_keys' must be provided when 'crop_image' is true (from dataset metadata)."
+            )
+        select = getattr(dataset_cfg, "crop_camera_select", "base")
+        crop_target_keys = resolve_crop_camera_keys(camera_keys, select)
+        crop_applies_globally = frozenset(camera_keys) == crop_target_keys
+        cw = dataset_cfg.crop_w
+        ch = dataset_cfg.crop_h
+        if cw is None or ch is None:
+            raise ValueError("'crop_w' and 'crop_h' must be set when crop_image is true.")
+        crop_tf = FixedSpatialCrop(
+            top=dataset_cfg.crop_y,
+            left=dataset_cfg.crop_x,
+            height=ch,
+            width=cw,
+        )
+
+    return CropThenAugment(
+        crop_tf,
+        aug,
+        crop_target_keys=crop_target_keys,
+        crop_applies_globally=crop_applies_globally,
+    )

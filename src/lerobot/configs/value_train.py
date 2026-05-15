@@ -116,6 +116,7 @@ class ValueTrainPipelineConfig(HubMixin):
             )
 
         self.targets.validate()
+        self.dataset.validate()
 
         if hasattr(self.value, "target_key"):
             self.value.target_key = self.targets.target_field

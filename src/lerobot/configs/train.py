@@ -119,6 +119,8 @@ class TrainPipelineConfig(HubMixin):
                 "Policy is not configured. Please specify a pretrained policy with `--policy.path`."
             )
 
+        self.dataset.validate()
+
         if not self.job_name:
             if self.env is None:
                 self.job_name = f"{self.policy.type}"

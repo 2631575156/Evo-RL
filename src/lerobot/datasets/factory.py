@@ -26,7 +26,7 @@ from lerobot.datasets.lerobot_dataset import (
     MultiLeRobotDataset,
 )
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
-from lerobot.datasets.transforms import ImageTransforms
+from lerobot.datasets.transforms import build_dataset_image_transform, resolve_crop_camera_keys
 from lerobot.rl.acp_instance_table import ACPInstanceTableDataset
 from lerobot.utils.constants import ACTION, OBS_PREFIX, REWARD
 
@@ -81,14 +81,24 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
     Returns:
         LeRobotDataset | MultiLeRobotDataset
     """
-    image_transforms = (
-        ImageTransforms(cfg.dataset.image_transforms) if cfg.dataset.image_transforms.enable else None
-    )
-
     if isinstance(cfg.dataset.repo_id, str):
         ds_meta = LeRobotDatasetMetadata(
             cfg.dataset.repo_id, root=cfg.dataset.root, revision=cfg.dataset.revision
         )
+        image_transforms = build_dataset_image_transform(cfg.dataset, ds_meta.camera_keys)
+        if getattr(cfg.dataset, "crop_image", False):
+            sel = getattr(cfg.dataset, "crop_camera_select", "base")
+            resolved = resolve_crop_camera_keys(list(ds_meta.camera_keys), sel)
+            logging.info(
+                "Dataset fixed crop (decoded pixel space, before augmentations): "
+                "crop_x=%d crop_y=%d crop_w=%d crop_h=%d crop_camera_select=%r → keys=%s",
+                cfg.dataset.crop_x,
+                cfg.dataset.crop_y,
+                cfg.dataset.crop_w,
+                cfg.dataset.crop_h,
+                sel,
+                sorted(resolved),
+            )
         delta_timestamps = resolve_delta_timestamps(cfg.policy, ds_meta)
         if not cfg.dataset.streaming:
             dataset = LeRobotDataset(
