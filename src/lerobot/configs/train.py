@@ -77,8 +77,7 @@ class TrainPipelineConfig(HubMixin):
     acp: ACPConfig = field(default_factory=ACPConfig)
     enable_subtask_ce: bool = False
     subtask_loss_weight: float = 1.0
-    subtask_label_key: str = "observation.subtask.tokens"
-    subtask_mask_key: str = "observation.subtask.attention_mask"
+    subtask_loss_mask_key: str = "observation.subtask.loss_mask"
 
     # RA-BC (Reward-Aligned Behavior Cloning) parameters
     use_rabc: bool = False  # Enable reward-weighted training
@@ -161,10 +160,8 @@ class TrainPipelineConfig(HubMixin):
             raise ValueError("'acp.instance_table_path' must be non-empty when provided.")
         if self.subtask_loss_weight < 0:
             raise ValueError("'subtask_loss_weight' must be non-negative.")
-        if self.enable_subtask_ce and (not self.subtask_label_key or not self.subtask_mask_key):
-            raise ValueError(
-                "'subtask_label_key' and 'subtask_mask_key' must be non-empty when enable_subtask_ce=true."
-            )
+        if self.enable_subtask_ce and not self.subtask_loss_mask_key:
+            raise ValueError("'subtask_loss_mask_key' must be non-empty when enable_subtask_ce=true.")
 
         if self.use_rabc and not self.rabc_progress_path:
             # Auto-detect from dataset path

@@ -47,8 +47,7 @@ from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.utils.constants import (
     ACTION,
     OBS_LANGUAGE_ATTENTION_MASK,
-    OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
-    OBS_LANGUAGE_SUBTASK_TOKENS,
+    OBS_LANGUAGE_SUBTASK_LOSS_MASK,
     OBS_LANGUAGE_TOKENS,
     OPENPI_ATTENTION_MASK_VALUE,
 )
@@ -634,12 +633,19 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         return time.to(dtype=torch.float32, device=device)
 
     def embed_prefix(
-        self, images, img_masks, tokens, masks
+        self, images, img_masks, tokens, masks, subtask_loss_mask=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Embed images with SigLIP and language tokens with embedding layer."""
+        """Embed images with SigLIP and language tokens with embedding layer.
+
+        When ``subtask_loss_mask`` is provided (a [B, num_lang_tokens] bool tensor
+        marking the "{subtask};" span inside the language prompt), those language
+        tokens get a causal attention mask (mask_ar=1) so the subtask span is a valid
+        autoregressive next-token target, while images and the rest of the prompt stay
+        bidirectional. See ``make_att_2d_masks`` for the mask_ar semantics.
+        """
         embs = []
         pad_masks = []
-        att_masks = []
+        num_img_embs_total = 0
 
         # Process images
         for img, img_mask in zip(images, img_masks, strict=True):
@@ -652,7 +658,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
             embs.append(img_emb)
             pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
-            att_masks += [0] * num_img_embs
+            num_img_embs_total += num_img_embs
 
         # Process language tokens
         def lang_embed_func(tokens):
@@ -663,16 +669,23 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         lang_emb = self._apply_checkpoint(lang_embed_func, tokens)
         embs.append(lang_emb)
         pad_masks.append(masks)
-
         num_lang_embs = lang_emb.shape[1]
-        att_masks += [0] * num_lang_embs
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
-        att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
-
         bsize = pad_masks.shape[0]
-        att_masks = att_masks[None, :].expand(bsize, len(att_masks))
+        device = pad_masks.device
+
+        # mask_ar: 0 = shares the (bidirectional) block of the previous token,
+        # 1 = starts a new causal block. Images + language are bidirectional by
+        # default; the subtask span is made causal so its cross-entropy is a valid
+        # next-token objective and the action expert can still attend to it.
+        img_att = torch.zeros(bsize, num_img_embs_total, dtype=torch.bool, device=device)
+        if subtask_loss_mask is not None:
+            lang_att = subtask_loss_mask.to(device=device, dtype=torch.bool)
+        else:
+            lang_att = torch.zeros(bsize, num_lang_embs, dtype=torch.bool, device=device)
+        att_masks = torch.cat([img_att, lang_att], dim=1)
 
         return embs, pad_masks, att_masks
 
@@ -723,8 +736,22 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, images, img_masks, tokens, masks, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss."""
+    def forward(
+        self, images, img_masks, tokens, masks, actions, noise=None, time=None, subtask_loss_mask=None
+    ) -> tuple[Tensor, Tensor]:
+        """Do a full training forward pass.
+
+        A single joint forward over ``[images | language prompt]`` (PaliGemma tower)
+        and ``[noisy actions]`` (action expert) produces both the flow-matching action
+        loss and the language hidden states used for the subtask cross-entropy.
+
+        Returns:
+            (action_losses, lang_hidden):
+              - action_losses: per-element flow-matching MSE, shape [B, chunk, action_dim].
+              - lang_hidden: PaliGemma hidden states over the language tokens, shape
+                [B, num_lang_tokens, width]. The caller applies the LM head on the
+                subtask span of these to compute the subtask CE.
+        """
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
 
@@ -735,7 +762,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, tokens, masks, subtask_loss_mask=subtask_loss_mask
+        )
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, time)
 
         if (
@@ -754,7 +783,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
-            (_, suffix_out), _ = self.paligemma_with_expert.forward(
+            (prefix_out, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
                 past_key_values=None,
@@ -762,9 +791,9 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
             )
-            return suffix_out
+            return prefix_out, suffix_out
 
-        suffix_out = self._apply_checkpoint(
+        prefix_out, suffix_out = self._apply_checkpoint(
             forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
         )
 
@@ -775,60 +804,12 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             return self.action_out_proj(suffix_out)
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
+        action_losses = F.mse_loss(u_t, v_t, reduction="none")
 
-        return F.mse_loss(u_t, v_t, reduction="none")
-
-    def forward_subtask_lm_logits(
-        self,
-        images,
-        img_masks,
-        tokens,
-        masks,
-        subtask_tokens,
-        subtask_masks,
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Compute autoregressive LM logits over subtask tokens (teacher forcing)."""
-        if subtask_tokens.shape[1] < 2:
-            raise ValueError(
-                "subtask token sequence length must be >= 2 for next-token cross-entropy training."
-            )
-
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
-        subtask_inputs = subtask_tokens[:, :-1]
-        subtask_targets = subtask_tokens[:, 1:]
-        subtask_target_masks = subtask_masks[:, 1:].to(dtype=torch.bool)
-        subtask_input_masks = subtask_masks[:, :-1].to(dtype=torch.bool)
-
-        subtask_embs = self.paligemma_with_expert.embed_language_tokens(subtask_inputs)
-        subtask_embs = subtask_embs * math.sqrt(subtask_embs.shape[-1])
-        if (
-            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
-            == torch.bfloat16
-        ):
-            prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
-            subtask_embs = subtask_embs.to(dtype=torch.bfloat16)
-
-        full_embs = torch.cat([prefix_embs, subtask_embs], dim=1)
-        full_pad_masks = torch.cat([prefix_pad_masks, subtask_input_masks], dim=1)
-        full_att_masks = torch.cat([prefix_att_masks, subtask_input_masks], dim=1)
-
-        att_2d_masks = make_att_2d_masks(full_pad_masks, full_att_masks)
-        position_ids = torch.cumsum(full_pad_masks, dim=1) - 1
-        att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
-
-        (prefix_out, _), _ = self.paligemma_with_expert.forward(
-            attention_mask=att_2d_masks_4d,
-            position_ids=position_ids,
-            past_key_values=None,
-            inputs_embeds=[full_embs, None],
-            use_cache=False,
-            adarms_cond=[None, None],
-        )
-
-        hidden = prefix_out[:, -subtask_inputs.shape[1] :, :]
-        lm_head = self.paligemma_with_expert.paligemma.lm_head
-        logits = lm_head(hidden)
-        return logits, subtask_targets, subtask_target_masks
+        # Language hidden states are the last `num_lang_tokens` positions of the
+        # prefix output (prefix = [image tokens | language tokens]).
+        lang_hidden = prefix_out[:, -tokens.shape[1] :, :]
+        return action_losses, lang_hidden
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
@@ -1301,8 +1282,7 @@ class PI05Policy(PreTrainedPolicy):
         reduction: str = "mean",
         *,
         return_subtask_outputs: bool = False,
-        subtask_token_key: str = OBS_LANGUAGE_SUBTASK_TOKENS,
-        subtask_mask_key: str = OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
+        subtask_loss_mask_key: str = OBS_LANGUAGE_SUBTASK_LOSS_MASK,
     ) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training.
 
@@ -1311,6 +1291,10 @@ class PI05Policy(PreTrainedPolicy):
             reduction: How to reduce the loss. Options:
                 - "mean": Return scalar mean loss (default, backward compatible)
                 - "none": Return per-sample losses of shape (batch_size,) for RA-BC weighting
+            return_subtask_outputs: If True, also return the subtask cross-entropy
+                tensors (subtask_logits / subtask_targets / subtask_target_mask) in
+                loss_dict for the caller to compose the subtask CE loss.
+            subtask_loss_mask_key: Batch key of the per-token subtask loss mask.
         """
         # Prepare inputs
         images, img_masks = self._preprocess_images(batch)
@@ -1318,8 +1302,12 @@ class PI05Policy(PreTrainedPolicy):
 
         actions = self.prepare_action(batch)
 
-        # Compute loss (no separate state needed for PI05)
-        losses = self.model.forward(images, img_masks, tokens, masks, actions)
+        subtask_loss_mask = batch.get(subtask_loss_mask_key) if return_subtask_outputs else None
+
+        # Single joint forward: flow-matching action loss + language hidden states.
+        losses, lang_hidden = self.model.forward(
+            images, img_masks, tokens, masks, actions, subtask_loss_mask=subtask_loss_mask
+        )
 
         # Truncate losses to actual action dimensions
         original_action_dim = self.config.output_features[ACTION].shape[0]
@@ -1340,44 +1328,60 @@ class PI05Policy(PreTrainedPolicy):
             loss_dict["loss"] = loss.item()
 
         if return_subtask_outputs:
-            subtask_tokens = batch[subtask_token_key]
-            subtask_masks = batch[subtask_mask_key]
-            subtask_logits, subtask_targets, subtask_target_masks = self.model.forward_subtask_lm_logits(
-                images,
-                img_masks,
-                tokens,
-                masks,
-                subtask_tokens,
-                subtask_masks,
+            if subtask_loss_mask is None:
+                raise KeyError(
+                    f"return_subtask_outputs=True requires '{subtask_loss_mask_key}' in the batch. "
+                    "Regenerate the dataset with convert_raw2lerobot.py --subtask and make sure the "
+                    "pi05 processor wove the subtask into the prompt."
+                )
+            subtask_logits, subtask_targets, subtask_target_mask = self._compute_subtask_ce(
+                lang_hidden, tokens, subtask_loss_mask
             )
             # Keep tensors in the output dict for training-time loss composition.
             # Callers should consume/remove these before logging.
             loss_dict["subtask_logits"] = subtask_logits
             loss_dict["subtask_targets"] = subtask_targets
-            loss_dict["subtask_target_mask"] = subtask_target_masks
+            loss_dict["subtask_target_mask"] = subtask_target_mask
 
         return loss, loss_dict
 
-    def forward_subtask_logits(
-        self,
-        batch: dict[str, Tensor],
-        *,
-        subtask_token_key: str = OBS_LANGUAGE_SUBTASK_TOKENS,
-        subtask_mask_key: str = OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
+    def _compute_subtask_ce(
+        self, lang_hidden: Tensor, tokens: Tensor, subtask_loss_mask: Tensor
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Return LM logits, next-token labels and mask for subtask CE."""
-        images, img_masks = self._preprocess_images(batch)
-        tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
-        subtask_tokens = batch[subtask_token_key]
-        subtask_masks = batch[subtask_mask_key]
-        return self.model.forward_subtask_lm_logits(
-            images,
-            img_masks,
-            tokens,
-            masks,
-            subtask_tokens,
-            subtask_masks,
-        )
+        """Gather the subtask span and apply the LM head to get the subtask CE inputs.
+
+        Each sample's "{subtask};" tokens form one contiguous span. We predict subtask
+        token t from the language hidden state at position t-1 (teacher-forced
+        next-token). Variable-length spans are right-padded to the batch maximum.
+
+        Returns:
+            (logits, targets, valid):
+              - logits:  [B, S_max, vocab] LM-head logits at the CE input positions.
+              - targets: [B, S_max] gold subtask token ids.
+              - valid:   [B, S_max] bool, True where the slot is a real subtask token.
+        """
+        bsize, seq_len, width = lang_hidden.shape
+        mask = subtask_loss_mask.to(device=lang_hidden.device, dtype=torch.bool)
+        counts = mask.sum(dim=1)  # [B] number of subtask tokens per sample
+        # Index of the first subtask token per sample (argmax of the bool mask).
+        starts = torch.argmax(mask.to(torch.int8), dim=1)  # [B]
+        s_max = int(counts.max().clamp(min=1).item())
+
+        ar = torch.arange(s_max, device=lang_hidden.device)
+        target_pos = starts[:, None] + ar[None, :]  # [B, S_max]
+        input_pos = target_pos - 1  # predict each target from the previous hidden state
+        valid = ar[None, :] < counts[:, None]  # [B, S_max]
+
+        target_pos = target_pos.clamp(0, seq_len - 1)
+        input_pos = input_pos.clamp(0, seq_len - 1)
+
+        targets = torch.gather(tokens, 1, target_pos)  # [B, S_max]
+        gather_idx = input_pos[:, :, None].expand(bsize, s_max, width)
+        hidden = torch.gather(lang_hidden, 1, gather_idx)  # [B, S_max, width]
+
+        lm_head = self.model.paligemma_with_expert.paligemma.lm_head
+        logits = lm_head(hidden)  # [B, S_max, vocab]
+        return logits, targets, valid
 
     def _get_default_peft_targets(self) -> dict[str, any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""

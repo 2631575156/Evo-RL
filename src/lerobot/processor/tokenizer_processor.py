@@ -34,8 +34,7 @@ from lerobot.utils.constants import (
     ACTION_TOKEN_MASK,
     ACTION_TOKENS,
     OBS_LANGUAGE_ATTENTION_MASK,
-    OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
-    OBS_LANGUAGE_SUBTASK_TOKENS,
+    OBS_LANGUAGE_SUBTASK_LOSS_MASK,
     OBS_LANGUAGE_TOKENS,
 )
 from lerobot.utils.import_utils import _transformers_available
@@ -184,8 +183,14 @@ class TokenizerProcessorStep(ObservationProcessorStep):
         if task is None:
             raise ValueError("Task cannot be None")
 
+        # When the pi05 prompt builder wove a "{subtask};" segment into the prompt
+        # it stored that segment's character span; tokenize with offset mapping so
+        # we can derive a per-token subtask loss mask (approach (a)).
+        complementary_data = self.transition.get(TransitionKey.COMPLEMENTARY_DATA) or {}
+        subtask_char_span = complementary_data.get("subtask_char_span")
+
         # Tokenize the task (this will create CPU tensors)
-        tokenized_prompt = self._tokenize_text(task)
+        tokenized_prompt = self._tokenize_text(task, return_offsets_mapping=subtask_char_span is not None)
 
         # Detect the device from existing tensors in the transition to ensure consistency
         target_device = self._detect_device(self.transition)
@@ -204,23 +209,22 @@ class TokenizerProcessorStep(ObservationProcessorStep):
         new_observation[OBS_LANGUAGE_TOKENS] = tokenized_prompt["input_ids"]
         new_observation[OBS_LANGUAGE_ATTENTION_MASK] = tokenized_prompt["attention_mask"].to(dtype=torch.bool)
 
-        # Tokenize subtask if available
-        subtask = self.get_subtask(self.transition)
-        if subtask is not None:
-            tokenized_subtask = self._tokenize_text(subtask)
-
-            # Move new tokenized tensors to the detected device
-            if target_device is not None:
-                tokenized_subtask = {
-                    k: v.to(target_device) if isinstance(v, torch.Tensor) else v
-                    for k, v in tokenized_subtask.items()
-                }
-
-            # Add tokenized subtask to the observation
-            new_observation[OBS_LANGUAGE_SUBTASK_TOKENS] = tokenized_subtask["input_ids"]
-            new_observation[OBS_LANGUAGE_SUBTASK_ATTENTION_MASK] = tokenized_subtask["attention_mask"].to(
-                dtype=torch.bool
-            )
+        # Build the per-token subtask loss mask from the offset mapping. A token
+        # belongs to the subtask span iff it is a real (non-empty) token whose
+        # character offsets fall fully inside the recorded "{subtask};" span.
+        if subtask_char_span is not None:
+            offsets = tokenized_prompt["offset_mapping"]  # (B, L, 2) character offsets
+            tok_start = offsets[..., 0]
+            tok_end = offsets[..., 1]
+            span_start = torch.tensor(
+                [int(s[0]) for s in subtask_char_span], device=tok_start.device
+            ).unsqueeze(1)
+            span_end = torch.tensor(
+                [int(s[1]) for s in subtask_char_span], device=tok_start.device
+            ).unsqueeze(1)
+            is_real_token = tok_end > tok_start
+            loss_mask = is_real_token & (tok_start >= span_start) & (tok_end <= span_end)
+            new_observation[OBS_LANGUAGE_SUBTASK_LOSS_MASK] = loss_mask.to(dtype=torch.bool)
 
         return new_observation
 
@@ -250,15 +254,20 @@ class TokenizerProcessorStep(ObservationProcessorStep):
 
         return None  # No tensors found, default will be CPU
 
-    def _tokenize_text(self, text: str | list[str]) -> dict[str, torch.Tensor]:
+    def _tokenize_text(
+        self, text: str | list[str], return_offsets_mapping: bool = False
+    ) -> dict[str, torch.Tensor]:
         """
         A wrapper around the tokenizer call.
 
         Args:
             text: A string or list of strings to tokenize.
+            return_offsets_mapping: If True, also return per-token character offsets
+                (requires a fast tokenizer). Used to locate the subtask span.
 
         Returns:
-            A dictionary containing tokenized 'input_ids' and 'attention_mask' as PyTorch tensors.
+            A dictionary containing tokenized 'input_ids' and 'attention_mask' (and
+            'offset_mapping' when requested) as PyTorch tensors.
         """
         return self.input_tokenizer(
             text,
@@ -267,6 +276,7 @@ class TokenizerProcessorStep(ObservationProcessorStep):
             padding=self.padding,
             padding_side=self.padding_side,
             return_tensors="pt",
+            return_offsets_mapping=return_offsets_mapping,
         )
 
     def get_config(self) -> dict[str, Any]:

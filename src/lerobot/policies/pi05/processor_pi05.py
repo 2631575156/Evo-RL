@@ -76,14 +76,34 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         state_np = state.cpu().numpy()
         discretized_states = np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
 
+        # Optional per-frame subtask label (present when training with subtask CE).
+        # When available we weave it into the prompt as format C:
+        #   "Task: {t}, State: {s}, Subtask: {subtask};\nAction: "
+        # and record the character span of the "{subtask};" segment so the
+        # downstream tokenizer step can build a per-token subtask loss mask.
+        subtasks = transition.get(TransitionKey.COMPLEMENTARY_DATA, {}).get("subtask")
+        if isinstance(subtasks, str):
+            subtasks = [subtasks]
+
         full_prompts = []
+        subtask_char_spans: list[tuple[int, int] | None] = []
         for i, task in enumerate(tasks):
             cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
             state_str = " ".join(map(str, discretized_states[i]))
-            full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
+            if subtasks is not None:
+                subtask_text = str(subtasks[i]).strip().replace("_", " ").replace("\n", " ")
+                head = f"Task: {cleaned_text}, State: {state_str}, Subtask: "
+                segment = f"{subtask_text};"
+                full_prompt = f"{head}{segment}\nAction: "
+                subtask_char_spans.append((len(head), len(head) + len(segment)))
+            else:
+                full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
+                subtask_char_spans.append(None)
             full_prompts.append(full_prompt)
 
         transition[TransitionKey.COMPLEMENTARY_DATA][self.task_key] = full_prompts
+        if subtasks is not None:
+            transition[TransitionKey.COMPLEMENTARY_DATA]["subtask_char_span"] = subtask_char_spans
         # Normalize state to [-1, 1] range if needed (assuming it's already normalized by normalizer processor step!!)
         # Discretize into 256 bins (see openpi `PaligemmaTokenizer.tokenize()`)
         return transition

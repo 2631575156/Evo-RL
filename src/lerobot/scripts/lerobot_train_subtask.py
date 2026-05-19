@@ -43,7 +43,7 @@ from lerobot.scripts.lerobot_eval import eval_policy_all
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.logging_utils import AverageMeter, MetricsTracker
 from lerobot.utils.random_utils import set_seed
-from lerobot.utils.constants import OBS_LANGUAGE_SUBTASK_ATTENTION_MASK, OBS_LANGUAGE_SUBTASK_TOKENS
+from lerobot.utils.constants import OBS_LANGUAGE_SUBTASK_LOSS_MASK
 from lerobot.utils.train_utils import (
     get_step_checkpoint_dir,
     get_step_identifier,
@@ -70,8 +70,7 @@ def update_policy(
     rabc_weights_provider=None,
     enable_subtask_ce: bool = False,
     subtask_loss_weight: float = 1.0,
-    subtask_label_key: str = OBS_LANGUAGE_SUBTASK_TOKENS,
-    subtask_mask_key: str = OBS_LANGUAGE_SUBTASK_ATTENTION_MASK,
+    subtask_loss_mask_key: str = OBS_LANGUAGE_SUBTASK_LOSS_MASK,
 ) -> tuple[MetricsTracker, dict]:
     """
     Performs a single training step to update the policy's weights.
@@ -115,8 +114,7 @@ def update_policy(
                         batch,
                         reduction="none",
                         return_subtask_outputs=True,
-                        subtask_token_key=subtask_label_key,
-                        subtask_mask_key=subtask_mask_key,
+                        subtask_loss_mask_key=subtask_loss_mask_key,
                     )
                 except TypeError as exc:
                     raise AttributeError(
@@ -140,8 +138,7 @@ def update_policy(
                     loss, output_dict = policy.forward(
                         batch,
                         return_subtask_outputs=True,
-                        subtask_token_key=subtask_label_key,
-                        subtask_mask_key=subtask_mask_key,
+                        subtask_loss_mask_key=subtask_loss_mask_key,
                     )
                 except TypeError as exc:
                     raise AttributeError(
@@ -329,6 +326,15 @@ def train(
             "Please regenerate dataset with convert_raw2lerobot.py --subtask."
         )
 
+    # Subtask CE backprops into the PaliGemma language tower and LM head; freezing
+    # the VLM (train_expert_only) would make the subtask CE a silent no-op.
+    if cfg.enable_subtask_ce and getattr(cfg.policy, "train_expert_only", False):
+        raise ValueError(
+            "enable_subtask_ce=true is incompatible with policy.train_expert_only=true: "
+            "the subtask CE only updates the (frozen) VLM language tower and LM head. "
+            "Set policy.train_expert_only=false to train the subtask objective."
+        )
+
     # Create environment used for evaluating checkpoints during training on simulation data.
     # On real-world data, no need to create an environment as evaluations are done outside train.py,
     # using the eval.py instead, with gym_dora environment and dora-rs.
@@ -445,9 +451,8 @@ def train(
         logging.info(f"{num_total_params=} ({format_big_number(num_total_params)})")
         if cfg.enable_subtask_ce:
             logging.info(
-                "Subtask CE enabled: label_key=%s mask_key=%s weight=%.4f",
-                cfg.subtask_label_key,
-                cfg.subtask_mask_key,
+                "Subtask CE enabled: loss_mask_key=%s weight=%.4f",
+                cfg.subtask_loss_mask_key,
                 cfg.subtask_loss_weight,
             )
 
@@ -524,16 +529,12 @@ def train(
         if acp_raw_batch_hook is not None:
             batch = acp_raw_batch_hook(batch, step)
         batch = preprocessor(batch)
-        if cfg.enable_subtask_ce:
-            missing_subtask_keys = [
-                key for key in (cfg.subtask_label_key, cfg.subtask_mask_key) if key not in batch
-            ]
-            if missing_subtask_keys:
-                raise KeyError(
-                    "Subtask CE requires tokenized subtask keys after preprocessing, missing: "
-                    f"{missing_subtask_keys}. "
-                    "Ensure dataset has top-level 'subtask' and tokenizer processor is enabled."
-                )
+        if cfg.enable_subtask_ce and cfg.subtask_loss_mask_key not in batch:
+            raise KeyError(
+                "Subtask CE requires the per-token subtask loss mask after preprocessing, "
+                f"missing: '{cfg.subtask_loss_mask_key}'. Ensure the dataset has a top-level "
+                "'subtask' field and the pi05 processor wove it into the prompt."
+            )
 
         if is_main_process and not logged_first_prompt:
             for key in prompt_keys:
@@ -564,8 +565,7 @@ def train(
             rabc_weights_provider=rabc_weights,
             enable_subtask_ce=cfg.enable_subtask_ce,
             subtask_loss_weight=cfg.subtask_loss_weight,
-            subtask_label_key=cfg.subtask_label_key,
-            subtask_mask_key=cfg.subtask_mask_key,
+            subtask_loss_mask_key=cfg.subtask_loss_mask_key,
         )
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we

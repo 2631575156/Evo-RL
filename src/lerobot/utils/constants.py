@@ -29,6 +29,10 @@ OBS_LANGUAGE_ATTENTION_MASK = OBS_LANGUAGE + ".attention_mask"
 OBS_LANGUAGE_SUBTASK = OBS_STR + ".subtask"
 OBS_LANGUAGE_SUBTASK_TOKENS = OBS_LANGUAGE_SUBTASK + ".tokens"
 OBS_LANGUAGE_SUBTASK_ATTENTION_MASK = OBS_LANGUAGE_SUBTASK + ".attention_mask"
+# Per-token boolean mask over OBS_LANGUAGE_TOKENS marking the subtask span
+# (the "{subtask};" segment) inside the combined pi05 prompt. Used for the
+# subtask cross-entropy loss and for the causal attention mask of that span.
+OBS_LANGUAGE_SUBTASK_LOSS_MASK = OBS_LANGUAGE_SUBTASK + ".loss_mask"
 
 ACTION = "action"
 ACTION_PREFIX = ACTION + "."
