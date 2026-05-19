@@ -89,7 +89,6 @@ def test_export_overlay_videos_uses_episode_index_for_subset_alignment(monkeypat
         dst,
         ep_values,
         ep_advantages,
-        ep_indicators,
         episode_timestamps_s,
         fps,
         vcodec,
@@ -98,6 +97,7 @@ def test_export_overlay_videos_uses_episode_index_for_subset_alignment(monkeypat
         frame_storage_mode,
         temp_dir_root,
         smooth_window=1,
+        show_advantage=False,
     ):
         assert isinstance(src, Path)
         assert isinstance(dst, Path)
@@ -109,8 +109,8 @@ def test_export_overlay_videos_uses_episode_index_for_subset_alignment(monkeypat
         assert temp_dir_root == tmp_path
         assert isinstance(ep_values, np.ndarray)
         assert isinstance(ep_advantages, np.ndarray)
-        assert isinstance(ep_indicators, np.ndarray)
         assert smooth_window == 1
+        assert show_advantage is False
         return dst
 
     monkeypatch.setattr(value_infer_viz, "_export_single_episode", _fake_export_single_episode)
@@ -142,7 +142,6 @@ def test_export_overlay_videos_passes_disk_storage_mode(monkeypatch, tmp_path: P
         dst,
         ep_values,
         ep_advantages,
-        ep_indicators,
         episode_timestamps_s,
         fps,
         vcodec,
@@ -151,6 +150,7 @@ def test_export_overlay_videos_passes_disk_storage_mode(monkeypatch, tmp_path: P
         frame_storage_mode,
         temp_dir_root,
         smooth_window=1,
+        show_advantage=False,
     ):
         assert isinstance(episode_timestamps_s, np.ndarray)
         assert tolerance_s > 0
@@ -193,6 +193,79 @@ def test_get_episode_value_bounds_returns_episode_min_max():
     y_min, y_max = value_infer_viz._get_episode_value_bounds(np.array([-0.7, -0.3, -0.5], dtype=np.float32))
     assert np.isclose(y_min, -0.7)
     assert np.isclose(y_max, -0.3)
+
+
+def test_draw_overlay_default_value_only():
+    frame = Image.new("RGB", (320, 240), color=(40, 40, 40))
+    values = np.array([-0.8, -0.6, -0.4], dtype=np.float32)
+    composed = value_infer_viz._draw_overlay(
+        frame=frame,
+        values=values,
+        current_step=2,
+        y_min=-0.8,
+        y_max=-0.4,
+        show_advantage=False,
+    )
+    assert composed.size == frame.size
+    assert composed.mode == "RGB"
+
+
+def test_draw_overlay_with_advantage_enabled():
+    frame = Image.new("RGB", (320, 240), color=(40, 40, 40))
+    values = np.array([-0.8, -0.6, -0.4], dtype=np.float32)
+    advantages = np.array([0.1, 0.2, 0.3], dtype=np.float32)
+    composed = value_infer_viz._draw_overlay(
+        frame=frame,
+        values=values,
+        current_step=2,
+        y_min=-0.8,
+        y_max=-0.4,
+        advantages=advantages,
+        show_advantage=True,
+        adv_y_min=0.1,
+        adv_y_max=0.3,
+    )
+    assert composed.size == frame.size
+
+
+def test_export_overlay_videos_forwards_show_advantage(monkeypatch, tmp_path: Path):
+    dataset = _FakeDataset()
+    captured: dict[str, bool] = {}
+
+    def _fake_export_single_episode(
+        src,
+        dst,
+        ep_values,
+        ep_advantages,
+        episode_timestamps_s,
+        fps,
+        vcodec,
+        tolerance_s,
+        video_backend,
+        frame_storage_mode,
+        temp_dir_root,
+        smooth_window=1,
+        show_advantage=False,
+    ):
+        captured["show_advantage"] = show_advantage
+        return dst
+
+    monkeypatch.setattr(value_infer_viz, "_export_single_episode", _fake_export_single_episode)
+
+    value_infer_viz._export_overlay_videos(
+        dataset=dataset,
+        value_field="complementary_info.value",
+        advantage_field="complementary_info.advantage",
+        indicator_field="complementary_info.acp_indicator",
+        viz_episodes="all",
+        video_key=None,
+        video_keys=None,
+        output_dir=tmp_path,
+        overwrite=True,
+        vcodec="libsvtav1",
+        show_advantage=True,
+    )
+    assert captured["show_advantage"] is True
 
 
 def test_reuse_existing_value_field_does_not_require_checkpoint_path():

@@ -451,6 +451,7 @@ def _export_visualization_outputs(
         vcodec=cfg.viz.vcodec,
         frame_storage_mode=cfg.viz.frame_storage_mode,
         smooth_window=cfg.viz.smooth_window,
+        show_advantage=cfg.viz.advantage,
     )
     logging.info("Exported %d overlay videos to %s", len(written_videos), viz_output_dir)
     return [str(path) for path in written_videos]

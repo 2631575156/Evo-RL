@@ -104,6 +104,7 @@ class ValueInferenceVizConfig:
     vcodec: str = "libsvtav1"
     frame_storage_mode: str = "memory"
     smooth_window: int = 1
+    advantage: bool = False
 
     def validate(self) -> None:
         if not self.episodes:

@@ -1,6 +1,8 @@
-# Value Indicator 可视化
+# Value 可视化
 
-目标：用指定 checkpoint 对指定 episode 做 value / indicator 可视化，并且不修改原始数据集。
+目标：用指定 checkpoint 对指定 episode 做 value 曲线可视化（可选叠加 advantage 曲线），并且不修改原始数据集。
+
+默认 `--viz.enable=true` 时**只绘制 value 曲线**。需要同时看 advantage 时加 `--viz.advantage=true`（并确保 `--acp.advantage_field` 指向数据集中已有列）。
 
 原始数据集不要直接跑 `lerobot-value-infer`，因为它会把 value / advantage / indicator 写回 `--dataset.root`。先复制一份工作副本，再对副本操作。
 
@@ -86,5 +88,28 @@ CUDA_VISIBLE_DEVICES=3 lerobot-value-infer \
   --viz.overwrite=true \
   --output_dir="$OUT" \
   --job_name=value_viz_socks_ep0_ckpt012000_viz_only
+```
+
+## 叠加 advantage 曲线
+
+在已有 value（及 advantage）列的数据集上，增加 `--viz.advantage=true`：
+
+```bash
+CUDA_VISIBLE_DEVICES=3 lerobot-value-infer \
+  --dataset.repo_id=local/lerobot_socks_short1400_v3_ep0_viz \
+  --dataset.root="$WORK" \
+  --dataset.episodes='[0]' \
+  --dataset.download_videos=false \
+  --inference.reuse_existing_value_field=true \
+  --acp.enable=false \
+  --acp.value_field=complementary_info.value_ckpt012000 \
+  --acp.advantage_field=complementary_info.advantage_ckpt012000 \
+  --viz.enable=true \
+  --viz.advantage=true \
+  --viz.episodes=0 \
+  --viz.video_key=observation.images.base \
+  --viz.overwrite=true \
+  --output_dir="$OUT" \
+  --job_name=value_viz_socks_ep0_ckpt012000_adv
 ```
 

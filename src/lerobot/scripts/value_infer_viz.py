@@ -132,13 +132,6 @@ def _to_1d_float(values: list | np.ndarray) -> np.ndarray:
     return arr.reshape(-1)
 
 
-def _to_1d_int(values: list | np.ndarray) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.int64)
-    if arr.ndim > 1:
-        arr = arr.reshape(arr.shape[0], -1)[:, 0]
-    return arr.reshape(-1)
-
-
 def _load_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     font_candidates = [
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
@@ -181,16 +174,14 @@ def _draw_overlay(
     frame: Image.Image,
     values: np.ndarray,
     current_step: int,
-    advantage_t: float,
-    acp_t: int,
-    highlight_current_point: bool,
     y_min: float,
     y_max: float,
-    indicators: np.ndarray | None = None,
+    *,
+    advantages: np.ndarray | None = None,
+    show_advantage: bool = False,
+    adv_y_min: float | None = None,
+    adv_y_max: float | None = None,
 ) -> Image.Image:
-    # Keep signature/call-sites stable; advantage is not rendered in this overlay.
-    _ = (advantage_t, highlight_current_point)
-
     rgba = frame.convert("RGBA")
     overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
@@ -210,6 +201,23 @@ def _draw_overlay(
     chart_w = max(1, chart_x1 - chart_x0)
     chart_h = max(1, chart_y1 - chart_y0)
 
+    draw_advantage = (
+        show_advantage
+        and advantages is not None
+        and len(advantages) == n
+        and adv_y_min is not None
+        and adv_y_max is not None
+    )
+
+    if draw_advantage:
+        value_chart_h = max(1, int(round(chart_h * 0.65)))
+        value_y0 = chart_y0
+        value_y1 = chart_y0 + value_chart_h
+    else:
+        value_chart_h = chart_h
+        value_y0 = chart_y0
+        value_y1 = chart_y1
+
     denom_y = max(1e-6, y_max - y_min)
     padding = denom_y * 0.05
     val_min = y_min - padding
@@ -218,21 +226,20 @@ def _draw_overlay(
     last = min(current_step, n - 1)
     denom_x = max(1, n - 1)
 
-    # Light grid + current-frame vertical cursor.
     grid_color = (255, 255, 255, 30)
     for frac in (0.25, 0.5, 0.75):
-        gy = int(round(chart_y0 + frac * chart_h))
+        gy = int(round(value_y0 + frac * value_chart_h))
         draw.line([(chart_x0, gy), (chart_x1, gy)], fill=grid_color, width=1)
     cx = int(round(chart_x0 + chart_w * (last / denom_x)))
-    draw.line([(cx, chart_y0), (cx, chart_y1)], fill=(255, 255, 255, 40), width=1)
+    draw.line([(cx, value_y0), (cx, value_y1)], fill=(255, 255, 255, 40), width=1)
 
     points = _curve_points(
         values=values,
         current_step=last,
         x0=chart_x0,
-        y0=chart_y0,
+        y0=value_y0,
         width=chart_w,
-        height=chart_h,
+        height=value_chart_h,
         y_min=val_min,
         y_max=val_max,
     )
@@ -241,44 +248,42 @@ def _draw_overlay(
     if len(points) >= 2:
         draw.line(points, fill=(100, 200, 255, 220), width=curve_width)
 
-    if indicators is not None and len(indicators) == n:
-        indicator_values = np.asarray(indicators, dtype=np.float32)
-        indicator_y0 = chart_y0 + int(round(chart_h * 0.70))
-        indicator_h = max(1, int(round(chart_h * 0.25)))
-        indicator_points = _curve_points(
-            values=indicator_values,
+    advantage_points: list[tuple[int, int]] = []
+    if draw_advantage:
+        adv_denom_y = max(1e-6, adv_y_max - adv_y_min)
+        adv_padding = adv_denom_y * 0.05
+        adv_min = adv_y_min - adv_padding
+        adv_max = adv_y_max + adv_padding
+        advantage_y0 = chart_y0 + int(round(chart_h * 0.70))
+        advantage_h = max(1, int(round(chart_h * 0.25)))
+        advantage_points = _curve_points(
+            values=np.asarray(advantages, dtype=np.float32),
             current_step=last,
             x0=chart_x0,
-            y0=indicator_y0,
+            y0=advantage_y0,
             width=chart_w,
-            height=indicator_h,
-            y_min=-0.05,
-            y_max=1.05,
+            height=advantage_h,
+            y_min=adv_min,
+            y_max=adv_max,
         )
         draw.line(
-            [(chart_x0, indicator_y0 + indicator_h), (chart_x1, indicator_y0 + indicator_h)],
-            fill=(255, 165, 0, 70),
+            [(chart_x0, advantage_y0 + advantage_h), (chart_x1, advantage_y0 + advantage_h)],
+            fill=(180, 120, 255, 70),
             width=1,
         )
         draw.line(
-            [(chart_x0, indicator_y0), (chart_x1, indicator_y0)],
-            fill=(255, 165, 0, 45),
+            [(chart_x0, advantage_y0), (chart_x1, advantage_y0)],
+            fill=(180, 120, 255, 45),
             width=1,
         )
-        if len(indicator_points) >= 2:
-            draw.line(indicator_points, fill=(255, 165, 0, 230), width=max(2, curve_width))
-        if len(indicator_points) >= 1:
-            ipx, ipy = indicator_points[-1]
-            indicator_radius = max(3, curve_width + 1)
-            indicator_color = (255, 80, 80, 255) if int(acp_t) == 1 else (255, 165, 0, 255)
+        if len(advantage_points) >= 2:
+            draw.line(advantage_points, fill=(180, 120, 255, 230), width=max(2, curve_width))
+        if len(advantage_points) >= 1:
+            apx, apy = advantage_points[-1]
+            adv_radius = max(3, curve_width + 1)
             draw.ellipse(
-                (
-                    ipx - indicator_radius,
-                    ipy - indicator_radius,
-                    ipx + indicator_radius,
-                    ipy + indicator_radius,
-                ),
-                fill=indicator_color,
+                (apx - adv_radius, apy - adv_radius, apx + adv_radius, apy + adv_radius),
+                fill=(120, 255, 160, 255),
             )
 
     if len(points) >= 1:
@@ -292,7 +297,10 @@ def _draw_overlay(
         )
 
         value_font = _load_font(max(16, height // 22))
-        value_text = f"value {float(values[last]):.4f} | indicator {int(acp_t)}"
+        if draw_advantage:
+            value_text = f"value {float(values[last]):.4f} | advantage {float(advantages[last]):.4f}"
+        else:
+            value_text = f"value {float(values[last]):.4f}"
         value_bbox = draw.textbbox((0, 0), value_text, font=value_font)
         text_w = value_bbox[2] - value_bbox[0]
         text_h = value_bbox[3] - value_bbox[1]
@@ -314,10 +322,9 @@ def _draw_overlay(
     legend_x = chart_x0 + 4
     legend_y = chart_y0 + 4
     legend_font = _load_font(max(12, height // 34))
-    legend_items = [
-        ((100, 200, 255, 230), "value"),
-        ((255, 165, 0, 230), "indicator"),
-    ]
+    legend_items: list[tuple[tuple[int, int, int, int], str]] = [((100, 200, 255, 230), "value")]
+    if draw_advantage:
+        legend_items.append(((180, 120, 255, 230), "advantage"))
     for color, label in legend_items:
         bbox = draw.textbbox((0, 0), label, font=legend_font)
         label_w = bbox[2] - bbox[0]
@@ -492,16 +499,19 @@ def _export_single_episode_from_frames(
     dst_video_path: Path,
     ep_values: np.ndarray,
     ep_advantages: np.ndarray,
-    ep_indicators: np.ndarray,
     fps: int,
     vcodec: str,
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    show_advantage: bool = False,
 ) -> Path:
     ep_values = _smooth_1d(ep_values, smooth_window)
     ep_advantages = _smooth_1d(ep_advantages, smooth_window)
     y_min, y_max = _get_episode_value_bounds(ep_values)
+    adv_y_min, adv_y_max = (
+        _get_episode_value_bounds(ep_advantages) if show_advantage else (None, None)
+    )
     n_frames = min(len(decoded_frames), len(ep_values))
     if n_frames == 0:
         raise ValueError(f"No frames available for export: {dst_video_path}")
@@ -517,12 +527,12 @@ def _export_single_episode_from_frames(
                     frame=decoded_frames[i],
                     values=ep_values,
                     current_step=i,
-                    advantage_t=float(ep_advantages[i]),
-                    acp_t=int(ep_indicators[i]),
-                    highlight_current_point=(int(ep_indicators[i]) == 1),
                     y_min=y_min,
                     y_max=y_max,
-                    indicators=ep_indicators,
+                    advantages=ep_advantages,
+                    show_advantage=show_advantage,
+                    adv_y_min=adv_y_min,
+                    adv_y_max=adv_y_max,
                 )
                 composed.save(temp_path / f"frame-{i:06d}.png")
 
@@ -541,12 +551,12 @@ def _export_single_episode_from_frames(
             frame=decoded_frames[i],
             values=ep_values,
             current_step=i,
-            advantage_t=float(ep_advantages[i]),
-            acp_t=int(ep_indicators[i]),
-            highlight_current_point=(int(ep_indicators[i]) == 1),
             y_min=y_min,
             y_max=y_max,
-            indicators=ep_indicators,
+            advantages=ep_advantages,
+            show_advantage=show_advantage,
+            adv_y_min=adv_y_min,
+            adv_y_max=adv_y_max,
         )
         composed_frames.append(composed)
 
@@ -559,7 +569,6 @@ def _export_single_episode(
     dst_video_path: Path,
     ep_values: np.ndarray,
     ep_advantages: np.ndarray,
-    ep_indicators: np.ndarray,
     episode_timestamps_s: np.ndarray,
     fps: int,
     vcodec: str,
@@ -568,6 +577,7 @@ def _export_single_episode(
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    show_advantage: bool = False,
 ) -> Path:
     decoded_frames = _decode_frames_at_timestamps(
         video_file=src_video_path,
@@ -582,12 +592,12 @@ def _export_single_episode(
         dst_video_path=dst_video_path,
         ep_values=ep_values,
         ep_advantages=ep_advantages,
-        ep_indicators=ep_indicators,
         fps=fps,
         vcodec=vcodec,
         frame_storage_mode=frame_storage_mode,
         temp_dir_root=temp_dir_root,
         smooth_window=smooth_window,
+        show_advantage=show_advantage,
     )
 
 
@@ -597,16 +607,19 @@ def _export_single_episode_multiview_from_frames(
     dst_video_path: Path,
     ep_values: np.ndarray,
     ep_advantages: np.ndarray,
-    ep_indicators: np.ndarray,
     fps: int,
     vcodec: str,
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    show_advantage: bool = False,
 ) -> Path:
     ep_values = _smooth_1d(ep_values, smooth_window)
     ep_advantages = _smooth_1d(ep_advantages, smooth_window)
     y_min, y_max = _get_episode_value_bounds(ep_values)
+    adv_y_min, adv_y_max = (
+        _get_episode_value_bounds(ep_advantages) if show_advantage else (None, None)
+    )
 
     n_frames = min(len(f) for f in all_cam_frames)
     n_frames = min(n_frames, len(ep_values))
@@ -642,12 +655,12 @@ def _export_single_episode_multiview_from_frames(
             frame=wide_frame,
             values=ep_values,
             current_step=i,
-            advantage_t=float(ep_advantages[i]) if i < len(ep_advantages) else 0.0,
-            acp_t=int(ep_indicators[i]) if i < len(ep_indicators) else 0,
-            highlight_current_point=False,
             y_min=y_min,
             y_max=y_max,
-            indicators=ep_indicators,
+            advantages=ep_advantages,
+            show_advantage=show_advantage,
+            adv_y_min=adv_y_min,
+            adv_y_max=adv_y_max,
         )
 
     if frame_storage_mode == "disk":
@@ -682,7 +695,6 @@ def _export_single_episode_multiview(
     dst_video_path: Path,
     ep_values: np.ndarray,
     ep_advantages: np.ndarray,
-    ep_indicators: np.ndarray,
     episode_timestamps_per_cam: list[np.ndarray],
     fps: int,
     vcodec: str,
@@ -691,6 +703,7 @@ def _export_single_episode_multiview(
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    show_advantage: bool = False,
 ) -> Path:
     all_cam_frames: list[list[Image.Image]] = []
     for src_path, ts in zip(src_video_paths, episode_timestamps_per_cam, strict=True):
@@ -707,12 +720,12 @@ def _export_single_episode_multiview(
         dst_video_path=dst_video_path,
         ep_values=ep_values,
         ep_advantages=ep_advantages,
-        ep_indicators=ep_indicators,
         fps=fps,
         vcodec=vcodec,
         frame_storage_mode=frame_storage_mode,
         temp_dir_root=temp_dir_root,
         smooth_window=smooth_window,
+        show_advantage=show_advantage,
     )
 
 
@@ -729,7 +742,9 @@ def _export_overlay_videos(
     vcodec: str,
     frame_storage_mode: str = "memory",
     smooth_window: int = 1,
+    show_advantage: bool = False,
 ) -> list[Path]:
+    _ = indicator_field
     selected_video_keys = _select_video_keys(
         camera_keys=list(dataset.meta.camera_keys),
         requested_video_keys=video_keys,
@@ -748,11 +763,6 @@ def _export_overlay_videos(
         advantages_all = _to_1d_float(raw_dataset[advantage_field])
     else:
         advantages_all = np.zeros_like(values_all, dtype=np.float32)
-
-    if indicator_field in column_names:
-        indicators_all = _to_1d_int(raw_dataset[indicator_field])
-    else:
-        indicators_all = np.zeros(values_all.shape[0], dtype=np.int64)
 
     episode_indices_all = np.asarray(raw_dataset["episode_index"], dtype=np.int64).reshape(-1)
     frame_indices_all = np.asarray(raw_dataset["frame_index"], dtype=np.int64).reshape(-1)
@@ -834,12 +844,11 @@ def _export_overlay_videos(
                     dst_path,
                     ep_values,
                     advantages_all[ep_positions],
-                    indicators_all[ep_positions],
                 )
             )
 
         desc_keys = ",".join(key.split(".")[-1] for key in selected_video_keys)
-        for payload, dst, vals, advs, inds in tqdm(
+        for payload, dst, vals, advs in tqdm(
             tasks,
             total=len(tasks),
             desc=f"Export overlay multiview [{desc_keys}]",
@@ -854,7 +863,6 @@ def _export_overlay_videos(
                         dst_video_path=dst,
                         ep_values=vals,
                         ep_advantages=advs,
-                        ep_indicators=inds,
                         episode_timestamps_per_cam=ts_per_cam,
                         fps=fps,
                         vcodec=vcodec,
@@ -863,6 +871,7 @@ def _export_overlay_videos(
                         frame_storage_mode=frame_storage_mode,
                         temp_dir_root=output_dir,
                         smooth_window=smooth_window,
+                        show_advantage=show_advantage,
                     )
                 )
             else:
@@ -873,12 +882,12 @@ def _export_overlay_videos(
                         dst_video_path=dst,
                         ep_values=vals,
                         ep_advantages=advs,
-                        ep_indicators=inds,
                         fps=fps,
                         vcodec=vcodec,
                         frame_storage_mode=frame_storage_mode,
                         temp_dir_root=output_dir,
                         smooth_window=smooth_window,
+                        show_advantage=show_advantage,
                     )
                 )
     else:
@@ -914,7 +923,6 @@ def _export_overlay_videos(
                         dst_path,
                         ep_values,
                         advantages_all[ep_positions],
-                        indicators_all[ep_positions],
                         ep_video_timestamps,
                     )
                 )
@@ -926,12 +934,11 @@ def _export_overlay_videos(
                         dst_path,
                         ep_values,
                         advantages_all[ep_positions],
-                        indicators_all[ep_positions],
                         None,
                     )
                 )
 
-        for src, frames, dst, vals, advs, inds, ts in tqdm(
+        for src, frames, dst, vals, advs, ts in tqdm(
             tasks,
             total=len(tasks),
             desc=f"Export overlay [{selected_video_key}]",
@@ -944,7 +951,6 @@ def _export_overlay_videos(
                         dst,
                         vals,
                         advs,
-                        inds,
                         ts,
                         fps,
                         vcodec,
@@ -953,6 +959,7 @@ def _export_overlay_videos(
                         frame_storage_mode,
                         output_dir,
                         smooth_window=smooth_window,
+                        show_advantage=show_advantage,
                     )
                 )
             else:
@@ -962,12 +969,12 @@ def _export_overlay_videos(
                         dst_video_path=dst,
                         ep_values=vals,
                         ep_advantages=advs,
-                        ep_indicators=inds,
                         fps=fps,
                         vcodec=vcodec,
                         frame_storage_mode=frame_storage_mode,
                         temp_dir_root=output_dir,
                         smooth_window=smooth_window,
+                        show_advantage=show_advantage,
                     )
                 )
 
