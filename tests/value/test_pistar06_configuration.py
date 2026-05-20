@@ -17,6 +17,7 @@ def test_pistar06_config_from_dict():
         "language_repo_id": "google/gemma-3-270m",
         "vision_repo_id": "google/siglip-so400m-patch14-384",
         "dropout": 0.2,
+        "unfreeze_language_last_n_layers": 2,
     }
     cfg = make_policy_config(payload.pop("type"), **payload)
     assert isinstance(cfg, Pistar06Config)
@@ -24,6 +25,7 @@ def test_pistar06_config_from_dict():
     assert cfg.num_bins == 101
     assert cfg.camera_features == ["observation.images.front"]
     assert cfg.loss_weight_key == "observation.value_loss_weight"
+    assert cfg.unfreeze_language_last_n_layers == 2
 
 
 def test_pistar06_preset_uses_cosine_decay_with_warmup():

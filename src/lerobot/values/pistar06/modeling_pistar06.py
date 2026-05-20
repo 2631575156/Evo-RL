@@ -148,6 +148,71 @@ def _freeze_module(module: nn.Module) -> None:
         parameter.requires_grad = False
 
 
+def _get_transformer_layers(module: nn.Module) -> nn.ModuleList | list[nn.Module] | None:
+    direct_layers = getattr(module, "layers", None)
+    if direct_layers is not None:
+        return direct_layers
+
+    model = getattr(module, "model", None)
+    if model is not None:
+        nested_layers = getattr(model, "layers", None)
+        if nested_layers is not None:
+            return nested_layers
+
+    vision_model = getattr(module, "vision_model", None)
+    if vision_model is not None:
+        encoder = getattr(vision_model, "encoder", None)
+        if encoder is not None:
+            nested_layers = getattr(encoder, "layers", None)
+            if nested_layers is not None:
+                return nested_layers
+
+    encoder = getattr(module, "encoder", None)
+    if encoder is not None:
+        nested_layers = getattr(encoder, "layers", None)
+        if nested_layers is not None:
+            return nested_layers
+
+    vision_tower = getattr(module, "vision_tower", None)
+    if vision_tower is not None:
+        return _get_transformer_layers(vision_tower)
+
+    language_model = getattr(module, "language_model", None)
+    if language_model is not None:
+        return _get_transformer_layers(language_model)
+
+    paligemma = getattr(module, "paligemma", None)
+    if paligemma is not None:
+        return _get_transformer_layers(paligemma)
+
+    return None
+
+
+def _freeze_module_with_last_n_unfrozen(module: nn.Module, last_n_layers: int) -> None:
+    _freeze_module(module)
+    if last_n_layers <= 0:
+        return
+
+    layers = _get_transformer_layers(module)
+    if layers is None:
+        logging.warning(
+            "Requested to unfreeze last %s layers for %s, but no transformer layers were found.",
+            last_n_layers,
+            type(module).__name__,
+        )
+        return
+
+    total_layers = len(layers)
+    if total_layers == 0:
+        return
+
+    start_idx = max(0, total_layers - last_n_layers)
+    for layer in layers[start_idx:]:
+        layer.train()
+        for parameter in layer.parameters():
+            parameter.requires_grad = True
+
+
 def _maybe_enable_gradient_checkpointing(module: nn.Module) -> None:
     if hasattr(module, "gradient_checkpointing_enable"):
         module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -269,6 +334,7 @@ class Pi05VisionBackbone(nn.Module):
     def __init__(self, paligemma: nn.Module):
         super().__init__()
         self.paligemma = paligemma
+        self.vision_tower = paligemma.vision_tower
         vision_config = getattr(paligemma.config, "vision_config", None)
         projection_dim = getattr(vision_config, "projection_dim", None)
         hidden_size = getattr(vision_config, "hidden_size", projection_dim)
@@ -420,22 +486,44 @@ class Pistar06Model(nn.Module):
             nn.GELU(),
             nn.Dropout(cfg.dropout),
         )
-        self.final_norm = nn.LayerNorm(cfg.fusion_hidden_dim * 2)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, cfg.fusion_hidden_dim))
+        self.language_type_embedding = nn.Parameter(torch.zeros(1, 1, cfg.fusion_hidden_dim))
+        self.image_type_embedding = nn.Parameter(torch.zeros(1, 1, cfg.fusion_hidden_dim))
+        self.camera_position_embedding = nn.Parameter(
+            torch.zeros(1, cfg.max_camera_tokens, cfg.fusion_hidden_dim)
+        )
+        fusion_ffn_dim = cfg.fusion_ffn_dim or (4 * cfg.fusion_hidden_dim)
+        fusion_layer = nn.TransformerEncoderLayer(
+            d_model=cfg.fusion_hidden_dim,
+            nhead=cfg.fusion_num_heads,
+            dim_feedforward=fusion_ffn_dim,
+            dropout=cfg.dropout,
+            batch_first=True,
+            activation="gelu",
+            norm_first=True,
+        )
+        self.fusion_transformer = nn.TransformerEncoder(fusion_layer, num_layers=cfg.fusion_num_layers)
+        self.final_norm = nn.LayerNorm(cfg.fusion_hidden_dim)
         self.value_head = nn.Sequential(
-            nn.Linear(cfg.fusion_hidden_dim * 2, cfg.fusion_hidden_dim),
+            nn.Linear(cfg.fusion_hidden_dim, cfg.fusion_hidden_dim),
             nn.GELU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(cfg.fusion_hidden_dim, cfg.num_bins),
         )
+
+        nn.init.normal_(self.cls_token, std=0.02)
+        nn.init.normal_(self.language_type_embedding, std=0.02)
+        nn.init.normal_(self.image_type_embedding, std=0.02)
+        nn.init.normal_(self.camera_position_embedding, std=0.02)
 
         if cfg.use_gradient_checkpointing:
             _maybe_enable_gradient_checkpointing(self.language_model)
             _maybe_enable_gradient_checkpointing(self.vision_encoder)
 
         if cfg.freeze_language_model:
-            _freeze_module(self.language_model)
+            _freeze_module_with_last_n_unfrozen(self.language_model, cfg.unfreeze_language_last_n_layers)
         if cfg.freeze_vision_encoder:
-            _freeze_module(self.vision_encoder)
+            _freeze_module_with_last_n_unfrozen(self.vision_encoder, cfg.unfreeze_vision_last_n_layers)
 
     def _encode_images(self, flat_images: Tensor) -> Tensor:
         if hasattr(self.vision_encoder, "get_image_features"):
@@ -458,9 +546,7 @@ class Pistar06Model(nn.Module):
         if hidden is None:
             raise ValueError("Language model output does not contain `last_hidden_state`.")
 
-        token_mask = attention_mask.to(dtype=hidden.dtype).unsqueeze(-1)
-        denom = token_mask.sum(dim=1).clamp_min(1.0)
-        return (hidden * token_mask).sum(dim=1) / denom
+        return hidden
 
     def _preprocess_images(self, images: Tensor, image_attention_mask: Tensor) -> Tensor:
         if images.ndim != 5:
@@ -551,26 +637,43 @@ class Pistar06Model(nn.Module):
 
         language_context = torch.no_grad() if self.cfg.freeze_language_model else nullcontext()
         with language_context:
-            language_features = self._encode_language(
+            language_hidden = self._encode_language(
                 input_ids=input_ids, attention_mask=language_mask.long()
             )
 
         feature_dtype = torch.float32
         image_features = image_features.to(dtype=feature_dtype)
-        language_features = language_features.to(dtype=feature_dtype)
+        language_hidden = language_hidden.to(dtype=feature_dtype)
 
         image_tokens = self.image_projector(image_features).view(bsize, num_cameras, -1)
-        camera_token_mask = image_attention_mask.unsqueeze(-1).to(dtype=image_tokens.dtype)
-        image_tokens = image_tokens * camera_token_mask
+        if num_cameras > self.cfg.max_camera_tokens:
+            raise ValueError(
+                f"Number of cameras ({num_cameras}) exceeds max_camera_tokens={self.cfg.max_camera_tokens}."
+            )
 
-        camera_denominator = (
-            image_attention_mask.sum(dim=1, keepdim=True).to(dtype=image_tokens.dtype).clamp_min(1.0)
+        language_token_mask = language_mask.unsqueeze(-1).to(dtype=language_hidden.dtype)
+        language_denominator = language_token_mask.sum(dim=1).clamp_min(1.0)
+        language_features = (language_hidden * language_token_mask).sum(dim=1) / language_denominator
+        language_token = self.language_projector(language_features).unsqueeze(1)
+        language_token = language_token + self.language_type_embedding
+
+        image_tokens = image_tokens + self.image_type_embedding
+        image_tokens = image_tokens + self.camera_position_embedding[:, :num_cameras]
+
+        cls_token = self.cls_token.expand(bsize, -1, -1)
+        fusion_tokens = torch.cat([cls_token, language_token, image_tokens], dim=1)
+
+        fusion_padding_mask = torch.cat(
+            [
+                torch.zeros((bsize, 1), dtype=torch.bool, device=image_attention_mask.device),
+                torch.zeros((bsize, 1), dtype=torch.bool, device=image_attention_mask.device),
+                ~image_attention_mask,
+            ],
+            dim=1,
         )
-        image_pooled = image_tokens.sum(dim=1) / camera_denominator
-        language_token = self.language_projector(language_features)
-
-        joint_features = torch.cat([image_pooled, language_token], dim=-1)
-        return self.value_head(self.final_norm(joint_features))
+        fused = self.fusion_transformer(fusion_tokens, src_key_padding_mask=fusion_padding_mask)
+        cls_output = fused[:, 0]
+        return self.value_head(self.final_norm(cls_output))
 
 
 class Pistar06Policy(PreTrainedPolicy):
@@ -596,9 +699,9 @@ class Pistar06Policy(PreTrainedPolicy):
 
     def _frozen_checkpoint_prefixes(self) -> list[str]:
         prefixes: list[str] = []
-        if self.config.freeze_vision_encoder:
+        if self.config.freeze_vision_encoder and self.config.unfreeze_vision_last_n_layers == 0:
             prefixes.append("model.vision_encoder.")
-        if self.config.freeze_language_model:
+        if self.config.freeze_language_model and self.config.unfreeze_language_last_n_layers == 0:
             prefixes.append("model.language_model.")
         return prefixes
 
@@ -625,6 +728,8 @@ class Pistar06Policy(PreTrainedPolicy):
             "weights_mode": "partial" if excluded_prefixes else "full",
             "freeze_vision_encoder": bool(self.config.freeze_vision_encoder),
             "freeze_language_model": bool(self.config.freeze_language_model),
+            "unfreeze_vision_last_n_layers": int(self.config.unfreeze_vision_last_n_layers),
+            "unfreeze_language_last_n_layers": int(self.config.unfreeze_language_last_n_layers),
             "excluded_prefixes": excluded_prefixes,
             "saved_tensor_count": len(state_dict),
         }

@@ -41,6 +41,8 @@ class Pistar06Config(PreTrainedConfig):
     fusion_hidden_dim: int = 512
     fusion_num_layers: int = 2
     fusion_num_heads: int = 8
+    fusion_ffn_dim: int | None = None
+    max_camera_tokens: int = 8
 
     # Value head (distributional)
     num_bins: int = 201
@@ -52,6 +54,8 @@ class Pistar06Config(PreTrainedConfig):
     dtype: str = "float32"
     freeze_vision_encoder: bool = False
     freeze_language_model: bool = False
+    unfreeze_vision_last_n_layers: int = 0
+    unfreeze_language_last_n_layers: int = 0
     use_gradient_checkpointing: bool = False
     push_to_hub: bool = False
 
@@ -120,6 +124,10 @@ class Pistar06Config(PreTrainedConfig):
             raise ValueError("'value.fusion_num_heads' must be > 0.")
         if self.fusion_hidden_dim % self.fusion_num_heads != 0:
             raise ValueError("'value.fusion_hidden_dim' must be divisible by 'value.fusion_num_heads'.")
+        if self.fusion_ffn_dim is not None and self.fusion_ffn_dim <= 0:
+            raise ValueError("'value.fusion_ffn_dim' must be > 0 when specified.")
+        if self.max_camera_tokens <= 0:
+            raise ValueError("'value.max_camera_tokens' must be > 0.")
 
         if self.num_bins < 2:
             raise ValueError("'value.num_bins' must be >= 2.")
@@ -129,6 +137,10 @@ class Pistar06Config(PreTrainedConfig):
             raise ValueError("'value.dtype' must be one of {'float32', 'bfloat16'}.")
         if not 0.0 <= self.dropout < 1.0:
             raise ValueError("'value.dropout' must be within [0, 1).")
+        if self.unfreeze_vision_last_n_layers < 0:
+            raise ValueError("'value.unfreeze_vision_last_n_layers' must be >= 0.")
+        if self.unfreeze_language_last_n_layers < 0:
+            raise ValueError("'value.unfreeze_language_last_n_layers' must be >= 0.")
 
         if self.optimizer_lr <= 0:
             raise ValueError("'value.optimizer_lr' must be > 0.")

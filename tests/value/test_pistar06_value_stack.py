@@ -60,6 +60,11 @@ class _DummyVisionModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.image_proj = nn.Linear(3, 16)
+        self.vision_model = SimpleNamespace(
+            encoder=SimpleNamespace(
+                layers=nn.ModuleList([nn.Linear(16, 16), nn.Linear(16, 16), nn.Linear(16, 16)])
+            )
+        )
         self.config = SimpleNamespace(hidden_size=16)
         self.gradient_checkpointing = False
 
@@ -78,6 +83,7 @@ class _DummyLanguageModel(nn.Module):
         self.config = SimpleNamespace(hidden_size=32)
         self.embed = nn.Embedding(2048, 32)
         self.proj = nn.Linear(32, 32)
+        self.layers = nn.ModuleList([nn.Linear(32, 32), nn.Linear(32, 32), nn.Linear(32, 32)])
         self.gradient_checkpointing = False
 
     def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
@@ -236,6 +242,41 @@ def test_pistar06_model_forward(hf_stubs):
         image_attention_mask=torch.ones(3, 1, dtype=torch.bool),
     )
     assert outputs.shape == (3, 17)
+
+
+def test_pistar06_config_supports_partial_vlm_unfreeze():
+    cfg = Pistar06Config(
+        freeze_vision_encoder=True,
+        freeze_language_model=True,
+        unfreeze_vision_last_n_layers=2,
+        unfreeze_language_last_n_layers=1,
+    )
+    assert cfg.unfreeze_vision_last_n_layers == 2
+    assert cfg.unfreeze_language_last_n_layers == 1
+
+
+def test_pistar06_model_unfreezes_last_n_layers(hf_stubs):
+    del hf_stubs
+    cfg = Pistar06Config(
+        device="cpu",
+        camera_features=["observation.images.front"],
+        freeze_vision_encoder=True,
+        freeze_language_model=True,
+        unfreeze_vision_last_n_layers=2,
+        unfreeze_language_last_n_layers=1,
+    )
+    model = Pistar06Model(cfg)
+
+    vision_layers = model.vision_encoder.vision_model.encoder.layers
+    language_layers = model.language_model.layers
+
+    assert all(not p.requires_grad for p in vision_layers[0].parameters())
+    assert all(p.requires_grad for p in vision_layers[1].parameters())
+    assert all(p.requires_grad for p in vision_layers[2].parameters())
+
+    assert all(not p.requires_grad for p in language_layers[0].parameters())
+    assert all(not p.requires_grad for p in language_layers[1].parameters())
+    assert all(p.requires_grad for p in language_layers[2].parameters())
 
 
 def test_pistar06_model_can_use_pi05_backbone_bundle(monkeypatch, hf_stubs):
