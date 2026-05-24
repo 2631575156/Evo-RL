@@ -33,6 +33,11 @@ from typing import Any
 import pyarrow.dataset as pa_ds
 
 from lerobot.datasets.utils import load_episodes, load_info, load_tasks
+from lerobot.datasets.trajectory_type import (
+    build_episode_trajectory_types,
+    dataset_has_trajectory_fields,
+    summarize_trajectory_types,
+)
 from lerobot.utils.constants import HF_LEROBOT_HOME
 
 
@@ -155,6 +160,19 @@ def build_report(dataset_root: Path) -> dict[str, Any]:
     intervention_frames = 0
     intervention_episode_count = 0
 
+    trajectory_type_summary = None
+    if dataset_has_trajectory_fields(info["features"]):
+        episode_types = build_episode_trajectory_types(dataset_root)
+        episode_lengths = {
+            int(episodes_df["episode_index"][i]): int(episodes_df["length"][i])
+            for i in range(actual_episode_count)
+            if "episode_index" in episodes_df.columns and "length" in episodes_df.columns
+        }
+        trajectory_type_summary = summarize_trajectory_types(
+            episode_types,
+            episode_lengths=episode_lengths if episode_lengths else None,
+        )
+
     if (
         intervention_col in data_schema_names
         and episode_index_col in data_schema_names
@@ -251,6 +269,7 @@ def build_report(dataset_root: Path) -> dict[str, Any]:
             "episode_intervention_ratio": _safe_ratio(intervention_episode_count, actual_episode_count),
             "has_intervention_column": intervention_col in data_schema_names,
         },
+        "trajectory_type_metrics": trajectory_type_summary,
     }
 
 
@@ -307,6 +326,18 @@ def format_text_report(report: dict[str, Any]) -> str:
         f"- episode-level: episodes_with_intervention={intervention['episodes_with_intervention']}, "
         f"ratio={intervention['episode_intervention_ratio']:.4f}"
     )
+    lines.append("")
+
+    trajectory = report.get("trajectory_type_metrics")
+    lines.append("[Trajectory Type Metrics]")
+    if trajectory is None:
+        lines.append("- unavailable: dataset schema lacks trajectory classification fields")
+    else:
+        for traj_type, stats in sorted(trajectory.items()):
+            lines.append(
+                f"- {traj_type}: episodes={stats['episodes']} ({stats['episode_ratio']:.4f}), "
+                f"frames={stats['frames']} ({stats['frame_ratio']:.4f})"
+            )
     lines.append("")
 
     structure = report["structure"]

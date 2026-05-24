@@ -16,6 +16,7 @@
 
 from dataclasses import dataclass, field
 
+from lerobot.datasets.trajectory_type import validate_trajectory_types
 from lerobot.datasets.transforms import ImageTransformsConfig
 from lerobot.datasets.video_utils import get_safe_default_codec
 
@@ -35,6 +36,11 @@ class DatasetConfig:
     use_imagenet_stats: bool = True
     video_backend: str = field(default_factory=get_safe_default_codec)
     streaming: bool = False
+    # Optional trajectory-type filter. None keeps all episodes and only annotates `trajectory_type`.
+    trajectory_types: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        self.trajectory_types = validate_trajectory_types(self.trajectory_types)
 
 
 @dataclass

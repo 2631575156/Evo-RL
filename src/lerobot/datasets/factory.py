@@ -26,6 +26,11 @@ from lerobot.datasets.lerobot_dataset import (
     MultiLeRobotDataset,
 )
 from lerobot.datasets.streaming_dataset import StreamingLeRobotDataset
+from lerobot.datasets.trajectory_typed_dataset import TrajectoryTypedDataset
+from lerobot.datasets.trajectory_type import (
+    dataset_has_trajectory_fields,
+    summarize_trajectory_types,
+)
 from lerobot.datasets.transforms import ImageTransforms
 from lerobot.rl.acp_instance_table import ACPInstanceTableDataset
 from lerobot.utils.constants import ACTION, OBS_PREFIX, REWARD
@@ -85,6 +90,9 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
         ImageTransforms(cfg.dataset.image_transforms) if cfg.dataset.image_transforms.enable else None
     )
 
+    if cfg.dataset.trajectory_types is not None and cfg.dataset.streaming:
+        raise ValueError("Trajectory type filtering is not supported with streaming datasets.")
+
     if isinstance(cfg.dataset.repo_id, str):
         ds_meta = LeRobotDatasetMetadata(
             cfg.dataset.repo_id, root=cfg.dataset.root, revision=cfg.dataset.revision
@@ -130,6 +138,41 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | MultiLeRobotDatas
         for key in dataset.meta.camera_keys:
             for stats_type, stats in IMAGENET_STATS.items():
                 dataset.meta.stats[key][stats_type] = torch.tensor(stats, dtype=torch.float32)
+
+    if (
+        not cfg.dataset.streaming
+        and isinstance(dataset, LeRobotDataset)
+        and dataset_has_trajectory_fields(dataset.meta.features)
+    ):
+        if cfg.dataset.trajectory_types is not None:
+            logging.info(
+                "Applying trajectory type filter: %s",
+                cfg.dataset.trajectory_types,
+            )
+        dataset = TrajectoryTypedDataset(
+            base_dataset=dataset,
+            trajectory_types_filter=cfg.dataset.trajectory_types,
+        )
+        episode_lengths = {
+            int(dataset.meta.episodes["episode_index"][i]): int(dataset.meta.episodes["length"][i])
+            for i in range(len(dataset.meta.episodes))
+        }
+        summary = summarize_trajectory_types(
+            dataset.episode_trajectory_types,
+            episode_lengths=episode_lengths,
+        )
+        logging.info("Trajectory type distribution:\n%s", pformat(summary, indent=2))
+        if dataset.is_filtered and dataset.filtered_episode_indices is not None:
+            logging.info(
+                "Trajectory filter kept %d/%d episodes.",
+                len(dataset.filtered_episode_indices),
+                len(dataset.episode_trajectory_types),
+            )
+            if len(dataset.filtered_episode_indices) == 0:
+                raise ValueError(
+                    "Trajectory type filter removed all episodes. "
+                    f"Requested types: {cfg.dataset.trajectory_types}"
+                )
 
     acp_cfg = getattr(cfg, "acp", None)
     instance_table_path = getattr(acp_cfg, "instance_table_path", None)

@@ -16,6 +16,8 @@ from torch.optim import Optimizer
 from lerobot.configs import parser
 from lerobot.configs.value_train import ValueTrainPipelineConfig
 from lerobot.datasets.factory import make_dataset
+from lerobot.datasets.sampler import EpisodeAwareSampler
+from lerobot.datasets.trajectory_typed_dataset import resolve_sampler_episode_indices
 from lerobot.datasets.utils import cycle
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies.factory import make_policy, make_pre_post_processors
@@ -218,12 +220,25 @@ def value_train(
         logging.info(f"{num_learnable_params=} ({format_big_number(num_learnable_params)})")
         logging.info(f"{num_total_params=} ({format_big_number(num_total_params)})")
 
+    episode_indices_to_use = resolve_sampler_episode_indices(dataset)
+    if episode_indices_to_use is not None:
+        sampler = EpisodeAwareSampler(
+            dataset.meta.episodes["dataset_from_index"],
+            dataset.meta.episodes["dataset_to_index"],
+            episode_indices_to_use=episode_indices_to_use,
+            shuffle=True,
+        )
+        shuffle = False
+    else:
+        sampler = None
+        shuffle = not cfg.dataset.streaming
+
     dataloader = torch.utils.data.DataLoader(
         dataset,
         num_workers=cfg.num_workers,
         batch_size=cfg.batch_size,
-        shuffle=not cfg.dataset.streaming,
-        sampler=None,
+        shuffle=shuffle,
+        sampler=sampler,
         pin_memory=device.type == "cuda",
         drop_last=False,
         prefetch_factor=2 if cfg.num_workers > 0 else None,
