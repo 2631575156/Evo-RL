@@ -6,7 +6,7 @@ accelerate launch \
 --value.freeze_language_model=true \
 --value.freeze_vision_encoder=true \
 --targets.length_scale_quantile=0.9 \
---batch_size=8 --steps=50000 \
+--batch_size=16 --steps=50000 \
 --save_freq=2000 \
 --save_checkpoint=true  \
 --wandb.enable=true  \
