@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,11 +22,24 @@ from safetensors.torch import save_file
 from torch import Tensor, nn
 
 from lerobot.policies.pretrained import ActionSelectKwargs, PreTrainedPolicy
+from lerobot.datasets.trajectory_type import (
+    TRAJECTORY_AUTONOMOUS,
+    TRAJECTORY_EXPERT,
+    build_episode_trajectory_types,
+    dataset_has_trajectory_fields,
+)
 from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
 from lerobot.utils.import_utils import _transformers_available
 from lerobot.utils.recording_annotations import EPISODE_SUCCESS, resolve_episode_success_label
 from lerobot.values.pistar06.configuration_pistar06 import Pistar06Config
-from lerobot.values.pistar06.processor_pistar06 import PISTAR06_IMAGE_MASK_KEY, PISTAR06_IMAGES_KEY
+from lerobot.values.pistar06.processor_pistar06 import (
+    PISTAR06_IMAGE_MASK_KEY,
+    PISTAR06_IMAGES_KEY,
+    PISTAR06_NEXT_IMAGE_MASK_KEY,
+    PISTAR06_NEXT_IMAGES_KEY,
+    PISTAR06_NEXT_LANGUAGE_ATTENTION_MASK,
+    PISTAR06_NEXT_LANGUAGE_TOKENS,
+)
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import AutoConfig, AutoImageProcessor, AutoModel, AutoModelForCausalLM
@@ -133,6 +147,155 @@ def compute_normalized_value_targets(
 
     return targets
 
+
+def compute_progress_value_targets(
+    episode_indices: np.ndarray,
+    frame_indices: np.ndarray,
+    episode_lengths: dict[int, int],
+    episode_trajectory_types: dict[int, str],
+    *,
+    clip_min: float = -1.0,
+    clip_max: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    if episode_indices.shape != frame_indices.shape:
+        raise ValueError("episode_indices and frame_indices must have the same shape.")
+
+    targets = np.zeros(episode_indices.shape[0], dtype=np.float32)
+    loss_weights = np.zeros(episode_indices.shape[0], dtype=np.float32)
+
+    for i in range(episode_indices.shape[0]):
+        ep_idx = int(episode_indices[i])
+        if ep_idx not in episode_lengths:
+            raise KeyError(f"Missing episode length for episode_index={ep_idx}.")
+        if ep_idx not in episode_trajectory_types:
+            raise KeyError(f"Missing trajectory type for episode_index={ep_idx}.")
+
+        episode_length = int(episode_lengths[ep_idx])
+        if episode_length <= 0:
+            raise ValueError(f"Invalid non-positive episode length {episode_length} for episode_index={ep_idx}.")
+
+        if episode_trajectory_types[ep_idx] != TRAJECTORY_EXPERT:
+            continue
+
+        progress = float(frame_indices[i]) / float(episode_length)
+        targets[i] = np.clip(progress, clip_min, clip_max)
+        loss_weights[i] = 1.0
+
+    return targets, loss_weights
+
+
+def compute_td_rewards_and_done(
+    episode_indices: np.ndarray,
+    frame_indices: np.ndarray,
+    episode_lengths: dict[int, int],
+    episode_info: dict[int, EpisodeTargetInfo],
+    *,
+    terminal_window: int = 10,
+    success_reward: float = 1.0,
+    failure_reward: float = -0.6,
+) -> tuple[np.ndarray, np.ndarray]:
+    if episode_indices.shape != frame_indices.shape:
+        raise ValueError("episode_indices and frame_indices must have the same shape.")
+    if terminal_window < 0:
+        raise ValueError("'terminal_window' must be non-negative.")
+
+    rewards = np.zeros(episode_indices.shape[0], dtype=np.float32)
+    done = np.zeros(episode_indices.shape[0], dtype=np.float32)
+
+    for i in range(episode_indices.shape[0]):
+        ep_idx = int(episode_indices[i])
+        if ep_idx not in episode_lengths:
+            raise KeyError(f"Missing episode length for episode_index={ep_idx}.")
+        if ep_idx not in episode_info:
+            raise KeyError(f"Missing episode metadata for episode_index={ep_idx}.")
+
+        episode_length = int(episode_lengths[ep_idx])
+        frame_index = int(frame_indices[i])
+        is_terminal = abs(frame_index - episode_length) <= terminal_window
+        if not is_terminal:
+            continue
+
+        ep = episode_info[ep_idx]
+        rewards[i] = failure_reward if not ep.success else success_reward
+        done[i] = 1.0
+
+    return rewards, done
+
+
+def compute_td_loss_weights(
+    episode_indices: np.ndarray,
+    episode_trajectory_types: dict[int, str],
+) -> np.ndarray:
+    if episode_indices.ndim != 1:
+        raise ValueError("episode_indices must be rank-1.")
+
+    loss_weights = np.zeros(episode_indices.shape[0], dtype=np.float32)
+    for i in range(episode_indices.shape[0]):
+        ep_idx = int(episode_indices[i])
+        if ep_idx not in episode_trajectory_types:
+            raise KeyError(f"Missing trajectory type for episode_index={ep_idx}.")
+        trajectory_type = episode_trajectory_types[ep_idx]
+        if trajectory_type in {TRAJECTORY_EXPERT, TRAJECTORY_AUTONOMOUS}:
+            loss_weights[i] = 1.0
+
+    return loss_weights
+
+
+def compute_td_value_targets(
+    rewards: np.ndarray,
+    done: np.ndarray,
+    next_values: np.ndarray,
+    *,
+    gamma: float = 0.995,
+    clip_min: float = -1.0,
+    clip_max: float = 1.0,
+) -> np.ndarray:
+    if rewards.shape != done.shape or rewards.shape != next_values.shape:
+        raise ValueError("rewards, done, and next_values must share the same shape.")
+    if not 0.0 < gamma <= 1.0:
+        raise ValueError("'gamma' must be within (0, 1].")
+    if clip_min >= clip_max:
+        raise ValueError("'clip_min' must be < 'clip_max'.")
+
+    td_target = rewards + gamma * (1.0 - done) * next_values
+    return np.clip(td_target, clip_min, clip_max).astype(np.float32, copy=False)
+
+
+def _should_use_td_loss(targets_cfg, training_step: int) -> bool:
+    if targets_cfg is None:
+        return False
+    return (
+        targets_cfg.mode in {"rise_td", "rise_progress_td"}
+        and training_step >= targets_cfg.td_start_step
+    )
+
+
+def _resolve_hf_dataset(dataset):
+    hf_dataset = getattr(dataset, "hf_dataset", None)
+    if hf_dataset is not None:
+        return hf_dataset
+    base_dataset = getattr(dataset, "base_dataset", None)
+    if base_dataset is not None and getattr(base_dataset, "hf_dataset", None) is not None:
+        return base_dataset.hf_dataset
+    raise ValueError(
+        "Dataset does not expose 'hf_dataset'. Value target hooks require a LeRobotDataset-backed loader."
+    )
+
+
+def _resolve_dataset_root(dataset) -> Path:
+    root = getattr(dataset, "root", None)
+    if root is not None:
+        return Path(root)
+    base_dataset = getattr(dataset, "base_dataset", None)
+    if base_dataset is not None and getattr(base_dataset, "root", None) is not None:
+        return Path(base_dataset.root)
+    raise ValueError("Dataset does not expose 'root' for trajectory type resolution.")
+
+
+def _resolve_episode_trajectory_types(dataset) -> dict[int, str]:
+    if hasattr(dataset, "episode_trajectory_types"):
+        return dataset.episode_trajectory_types
+    return build_episode_trajectory_types(_resolve_dataset_root(dataset))
 
 
 def _resolve_load_dtype(dtype_name: str) -> torch.dtype:
@@ -593,6 +756,12 @@ class Pistar06Policy(PreTrainedPolicy):
             build_bin_centers(config.num_bins, config.bin_min, config.bin_max),
             persistent=False,
         )
+        self.target_model: Pistar06Model | None = None
+        self._value_targets_cfg = None
+        self._training_step: int = 0
+
+    def set_training_step(self, step: int) -> None:
+        self._training_step = int(step)
 
     def _frozen_checkpoint_prefixes(self) -> list[str]:
         prefixes: list[str] = []
@@ -759,6 +928,106 @@ class Pistar06Policy(PreTrainedPolicy):
         bin_centers = self.bin_centers.to(device=logits.device)
         return expected_value_from_logits(logits, bin_centers)
 
+    def init_target_model(self) -> None:
+        if self.target_model is not None:
+            return
+        self.target_model = deepcopy(self.model)
+        self.target_model.eval()
+        for parameter in self.target_model.parameters():
+            parameter.requires_grad = False
+
+    def update(self) -> None:
+        targets_cfg = self._value_targets_cfg
+        if not _should_use_td_loss(targets_cfg, self._training_step):
+            return
+        if self.target_model is None:
+            return
+
+        tau = float(targets_cfg.td_tau)
+        with torch.no_grad():
+            for param, target_param in zip(
+                self.model.parameters(),
+                self.target_model.parameters(),
+                strict=True,
+            ):
+                target_param.data.mul_(1.0 - tau)
+                target_param.data.add_(param.data * tau)
+
+    def _predict_target_next_values(self, batch: dict[str, Tensor]) -> Tensor:
+        if self.target_model is None:
+            raise RuntimeError(
+                "Target network is not initialized. Call init_target_model() before TD training."
+            )
+
+        required_keys = (
+            PISTAR06_NEXT_LANGUAGE_TOKENS,
+            PISTAR06_NEXT_LANGUAGE_ATTENTION_MASK,
+            PISTAR06_NEXT_IMAGES_KEY,
+            PISTAR06_NEXT_IMAGE_MASK_KEY,
+        )
+        for key in required_keys:
+            if key not in batch:
+                raise KeyError(
+                    f"Missing '{key}' in batch for TD target computation. "
+                    "Ensure observation_delta_indices=[0, 1] and next-state processor steps are enabled."
+                )
+
+        logits = self.target_model(
+            input_ids=batch[PISTAR06_NEXT_LANGUAGE_TOKENS],
+            attention_mask=batch[PISTAR06_NEXT_LANGUAGE_ATTENTION_MASK],
+            images=batch[PISTAR06_NEXT_IMAGES_KEY],
+            image_attention_mask=batch[PISTAR06_NEXT_IMAGE_MASK_KEY],
+        )
+        bin_centers = self.bin_centers.to(device=logits.device)
+        return expected_value_from_logits(logits, bin_centers)
+
+    @staticmethod
+    def _tensor_to_vector(batch: dict[str, Tensor], key: str, device: torch.device) -> Tensor:
+        value = batch[key]
+        if not isinstance(value, Tensor):
+            value = torch.as_tensor(value)
+        value = value.to(device=device, dtype=torch.float32, non_blocking=True)
+        if value.ndim == 2 and value.shape[-1] == 1:
+            value = value.squeeze(-1)
+        if value.ndim != 1:
+            raise ValueError(f"Expected rank-1 tensor for key '{key}', got shape={tuple(value.shape)}.")
+        return value
+
+    @staticmethod
+    def _compute_weighted_ce_loss(
+        logits: Tensor,
+        targets: Tensor,
+        bin_centers: Tensor,
+        sample_weight: Tensor | None,
+        loss_weight: float,
+    ) -> tuple[Tensor, Tensor]:
+        soft_target = project_values_to_bins(targets, bin_centers)
+        log_probs = functional.log_softmax(logits, dim=-1)
+        per_sample_loss = -(soft_target * log_probs).sum(dim=-1)
+        if sample_weight is not None:
+            per_sample_loss = per_sample_loss * sample_weight
+        if loss_weight != 1.0:
+            per_sample_loss = per_sample_loss * loss_weight
+        return per_sample_loss, soft_target
+
+    @staticmethod
+    def _maybe_zero_td_weights_for_next_pad(
+        batch: dict[str, Tensor],
+        td_loss_weight: Tensor,
+        state_feature: str,
+    ) -> Tensor:
+        pad_key = f"{state_feature}_is_pad"
+        if pad_key not in batch:
+            return td_loss_weight
+
+        pad_mask = batch[pad_key]
+        if not isinstance(pad_mask, Tensor):
+            pad_mask = torch.as_tensor(pad_mask)
+        if pad_mask.ndim == 2 and pad_mask.shape[1] >= 2:
+            next_is_pad = pad_mask[:, 1].to(device=td_loss_weight.device, dtype=torch.bool)
+            return td_loss_weight * (~next_is_pad).to(dtype=td_loss_weight.dtype)
+        return td_loss_weight
+
     @staticmethod
     def _compute_task_length_scales(
         task_lengths: dict[int, list[int]],
@@ -783,7 +1052,8 @@ class Pistar06Policy(PreTrainedPolicy):
         return task_scales
 
     def build_training_raw_batch_hook(self, dataset, targets_cfg):
-        raw_frames = dataset.hf_dataset.with_format(None)
+        self._value_targets_cfg = targets_cfg
+        raw_frames = _resolve_hf_dataset(dataset).with_format(None)
         frame_count = len(raw_frames)
         if frame_count == 0:
             raise ValueError("Dataset has no frames.")
@@ -798,10 +1068,12 @@ class Pistar06Policy(PreTrainedPolicy):
         has_success = targets_cfg.success_field in episodes_ds.column_names
 
         episode_info: dict[int, EpisodeTargetInfo] = {}
+        episode_lengths: dict[int, int] = {}
         task_lengths: dict[int, list[int]] = {}
         for i in range(n_episodes):
             ep_idx = int(episodes["episode_index"][i])
             ep_length = int(episodes["length"][i])
+            episode_lengths[ep_idx] = ep_length
             tasks = episodes["tasks"][i]
             task_name = tasks[0] if isinstance(tasks, list) else tasks
             if task_name not in dataset.meta.tasks.index:
@@ -824,26 +1096,116 @@ class Pistar06Policy(PreTrainedPolicy):
             )
             task_lengths.setdefault(task_index, []).append(ep_length)
 
-        task_scales = self._compute_task_length_scales(
-            task_lengths=task_lengths,
-            quantile=targets_cfg.length_scale_quantile,
-        )
+        use_progress = targets_cfg.mode in {"rise_progress", "rise_progress_td"}
+        use_td = targets_cfg.mode in {"rise_td", "rise_progress_td"}
 
-        value_targets = compute_normalized_value_targets(
-            episode_indices=episode_indices,
-            frame_indices=frame_indices,
-            episode_info=episode_info,
-            task_scales=task_scales,
-            c_fail_coef=targets_cfg.c_fail_coef,
-            clip_min=self.config.bin_min,
-            clip_max=self.config.bin_max,
-        )
+        episode_trajectory_types: dict[int, str] | None = None
+        if use_progress or use_td:
+            dataset_root = _resolve_dataset_root(dataset)
+            if not dataset_has_trajectory_fields(dataset.meta.features):
+                logging.warning(
+                    "Dataset at %s is missing trajectory classification fields. "
+                    "All episodes will be treated as non-expert for progress/TD targets.",
+                    dataset_root,
+                )
+            episode_trajectory_types = _resolve_episode_trajectory_types(dataset)
+
+        value_targets: np.ndarray | None = None
+        progress_loss_weights: np.ndarray | None = None
+        if use_progress:
+            expert_episode_count = sum(
+                1 for traj_type in episode_trajectory_types.values() if traj_type == TRAJECTORY_EXPERT
+            )
+            if expert_episode_count == 0:
+                raise ValueError(
+                    "targets.mode requires at least one expert episode for progress targets, but none were found."
+                )
+            logging.info(
+                "Using rise_progress value targets for %d/%d expert episodes.",
+                expert_episode_count,
+                len(episode_trajectory_types),
+            )
+            value_targets, progress_loss_weights = compute_progress_value_targets(
+                episode_indices=episode_indices,
+                frame_indices=frame_indices,
+                episode_lengths=episode_lengths,
+                episode_trajectory_types=episode_trajectory_types,
+                clip_min=targets_cfg.progress_clip_min,
+                clip_max=targets_cfg.progress_clip_max,
+            )
+        elif targets_cfg.mode == "pistar06":
+            task_scales = self._compute_task_length_scales(
+                task_lengths=task_lengths,
+                quantile=targets_cfg.length_scale_quantile,
+            )
+            value_targets = compute_normalized_value_targets(
+                episode_indices=episode_indices,
+                frame_indices=frame_indices,
+                episode_info=episode_info,
+                task_scales=task_scales,
+                c_fail_coef=targets_cfg.c_fail_coef,
+                clip_min=self.config.bin_min,
+                clip_max=self.config.bin_max,
+            )
+
+        td_rewards: np.ndarray | None = None
+        td_done: np.ndarray | None = None
+        td_loss_weights: np.ndarray | None = None
+        if use_td:
+            td_episode_count = sum(
+                1
+                for traj_type in episode_trajectory_types.values()
+                if traj_type in {TRAJECTORY_EXPERT, TRAJECTORY_AUTONOMOUS}
+            )
+            if td_episode_count == 0:
+                raise ValueError(
+                    "targets.mode requires at least one expert or autonomous episode for TD targets, "
+                    "but none were found."
+                )
+            logging.info(
+                "Using rise_td targets for %d/%d expert+autonomous episodes.",
+                td_episode_count,
+                len(episode_trajectory_types),
+            )
+            td_rewards, td_done = compute_td_rewards_and_done(
+                episode_indices=episode_indices,
+                frame_indices=frame_indices,
+                episode_lengths=episode_lengths,
+                episode_info=episode_info,
+                terminal_window=targets_cfg.td_terminal_window,
+                success_reward=targets_cfg.td_success_reward,
+                failure_reward=targets_cfg.td_failure_reward,
+            )
+            td_loss_weights = compute_td_loss_weights(
+                episode_indices=episode_indices,
+                episode_trajectory_types=episode_trajectory_types,
+            )
 
         max_index = int(np.max(absolute_indices))
-        value_target_lookup = np.zeros(max_index + 1, dtype=np.float32)
-        value_target_lookup[absolute_indices] = value_targets.astype(np.float32, copy=False)
+        value_target_lookup: np.ndarray | None = None
+        progress_loss_weight_lookup: np.ndarray | None = None
+        if value_targets is not None:
+            value_target_lookup = np.zeros(max_index + 1, dtype=np.float32)
+            value_target_lookup[absolute_indices] = value_targets.astype(np.float32, copy=False)
+        if progress_loss_weights is not None:
+            progress_loss_weight_lookup = np.zeros(max_index + 1, dtype=np.float32)
+            progress_loss_weight_lookup[absolute_indices] = progress_loss_weights.astype(
+                np.float32, copy=False
+            )
+
+        td_reward_lookup: np.ndarray | None = None
+        td_done_lookup: np.ndarray | None = None
+        td_loss_weight_lookup: np.ndarray | None = None
+        if td_rewards is not None and td_done is not None and td_loss_weights is not None:
+            td_reward_lookup = np.zeros(max_index + 1, dtype=np.float32)
+            td_done_lookup = np.zeros(max_index + 1, dtype=np.float32)
+            td_loss_weight_lookup = np.zeros(max_index + 1, dtype=np.float32)
+            td_reward_lookup[absolute_indices] = td_rewards.astype(np.float32, copy=False)
+            td_done_lookup[absolute_indices] = td_done.astype(np.float32, copy=False)
+            td_loss_weight_lookup[absolute_indices] = td_loss_weights.astype(np.float32, copy=False)
 
         target_key = targets_cfg.target_field
+        progress_loss_weight_key = self.config.loss_weight_key
 
         def value_target_hook(batch: dict[str, Any], step: int) -> dict[str, Any]:
             del step
@@ -854,18 +1216,55 @@ class Pistar06Policy(PreTrainedPolicy):
                 batch_indices = torch.as_tensor(batch_indices)
 
             batch_indices_np = batch_indices.detach().cpu().numpy().astype(np.int64, copy=False).reshape(-1)
-            target_values = torch.from_numpy(value_target_lookup[batch_indices_np]).to(dtype=torch.float32)
-            batch[target_key] = target_values
+
+            if value_target_lookup is not None:
+                target_values = torch.from_numpy(value_target_lookup[batch_indices_np]).to(dtype=torch.float32)
+                batch[target_key] = target_values
+            if progress_loss_weight_lookup is not None:
+                weight_values = torch.from_numpy(progress_loss_weight_lookup[batch_indices_np]).to(
+                    dtype=torch.float32
+                )
+                batch[progress_loss_weight_key] = weight_values
+            if td_reward_lookup is not None:
+                batch[targets_cfg.td_reward_field] = torch.from_numpy(
+                    td_reward_lookup[batch_indices_np]
+                ).to(dtype=torch.float32)
+            if td_done_lookup is not None:
+                batch[targets_cfg.td_done_field] = torch.from_numpy(td_done_lookup[batch_indices_np]).to(
+                    dtype=torch.float32
+                )
+            if td_loss_weight_lookup is not None:
+                batch[targets_cfg.td_loss_weight_field] = torch.from_numpy(
+                    td_loss_weight_lookup[batch_indices_np]
+                ).to(dtype=torch.float32)
             return batch
 
         return value_target_hook
 
     def forward(self, batch: dict[str, Tensor], reduction: str = "mean") -> tuple[Tensor, dict]:
-        if self.config.target_key not in batch:
+        targets_cfg = self._value_targets_cfg
+        mode = targets_cfg.mode if targets_cfg is not None else "pistar06"
+        use_progress = mode in {"pistar06", "rise_progress", "rise_progress_td"}
+        use_td = _should_use_td_loss(targets_cfg, self._training_step)
+        mode_has_td = mode in {"rise_td", "rise_progress_td"}
+
+        if use_progress and self.config.target_key not in batch:
             raise KeyError(
                 f"Missing target key '{self.config.target_key}' in batch. "
                 "Make sure lerobot-value-train target hook is enabled."
             )
+        if mode_has_td:
+            required_td_keys = (
+                targets_cfg.td_reward_field,
+                targets_cfg.td_done_field,
+                targets_cfg.td_loss_weight_field,
+            )
+            for key in required_td_keys:
+                if key not in batch:
+                    raise KeyError(
+                        f"Missing TD key '{key}' in batch. "
+                        "Make sure lerobot-value-train target hook is enabled for TD modes."
+                    )
 
         input_ids = batch[OBS_LANGUAGE_TOKENS]
         attention_mask = batch[OBS_LANGUAGE_ATTENTION_MASK]
@@ -873,63 +1272,73 @@ class Pistar06Policy(PreTrainedPolicy):
         image_attention_mask = batch[PISTAR06_IMAGE_MASK_KEY]
 
         device = next(self.model.parameters()).device
-        value_target = batch[self.config.target_key]
-        if not isinstance(value_target, Tensor):
-            value_target = torch.as_tensor(value_target)
-        value_target = value_target.to(device=device, dtype=torch.float32, non_blocking=True)
-        if value_target.ndim == 2 and value_target.shape[-1] == 1:
-            value_target = value_target.squeeze(-1)
-        if value_target.ndim != 1:
-            raise ValueError(
-                f"Value target must be rank-1 or [B,1], got shape={tuple(value_target.shape)} "
-                f"for key '{self.config.target_key}'."
-            )
-
         logits = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             images=images,
             image_attention_mask=image_attention_mask,
         )
-
         bin_centers = self.bin_centers.to(device=device)
-        soft_target = project_values_to_bins(value_target, bin_centers)
-        log_probs = functional.log_softmax(logits, dim=-1)
-        per_sample_loss = -(soft_target * log_probs).sum(dim=-1)
 
-        sample_weight = None
-        if self.config.loss_weight_key in batch:
-            sample_weight = batch[self.config.loss_weight_key]
-            if not isinstance(sample_weight, Tensor):
-                sample_weight = torch.as_tensor(sample_weight)
-            sample_weight = sample_weight.to(device=device, dtype=torch.float32, non_blocking=True)
-            if sample_weight.ndim == 2 and sample_weight.shape[-1] == 1:
-                sample_weight = sample_weight.squeeze(-1)
-            if sample_weight.ndim != 1:
-                raise ValueError(
-                    f"Loss weight must be rank-1 or [B,1], got shape={tuple(sample_weight.shape)} "
-                    f"for key '{self.config.loss_weight_key}'."
-                )
-            if sample_weight.shape[0] != per_sample_loss.shape[0]:
-                raise ValueError(
-                    f"Loss weight batch size mismatch: expected {per_sample_loss.shape[0]}, "
-                    f"got {sample_weight.shape[0]} for key '{self.config.loss_weight_key}'."
-                )
-            per_sample_loss = per_sample_loss * sample_weight
-
+        per_sample_loss = torch.zeros(logits.shape[0], device=device, dtype=torch.float32)
+        loss_dict: dict[str, float] = {}
         pred_value = expected_value_from_logits(logits, bin_centers)
-        value_mae = (pred_value - value_target).abs().mean()
+
+        if use_progress:
+            value_target = self._tensor_to_vector(batch, self.config.target_key, device)
+            progress_weight = None
+            if mode in {"rise_progress", "rise_progress_td"} and self.config.loss_weight_key in batch:
+                progress_weight = self._tensor_to_vector(batch, self.config.loss_weight_key, device)
+
+            progress_loss, _ = self._compute_weighted_ce_loss(
+                logits=logits,
+                targets=value_target,
+                bin_centers=bin_centers,
+                sample_weight=progress_weight,
+                loss_weight=targets_cfg.progress_loss_weight if targets_cfg is not None else 1.0,
+            )
+            per_sample_loss = per_sample_loss + progress_loss
+            loss_dict["loss_progress"] = float(progress_loss.mean().detach().item())
+            loss_dict["value_mae"] = float((pred_value - value_target).abs().mean().detach().item())
+            if progress_weight is not None:
+                loss_dict["progress_loss_weight_mean"] = float(progress_weight.mean().detach().item())
+
+        if use_td:
+            td_reward = self._tensor_to_vector(batch, targets_cfg.td_reward_field, device)
+            td_done = self._tensor_to_vector(batch, targets_cfg.td_done_field, device)
+            td_loss_weight = self._tensor_to_vector(batch, targets_cfg.td_loss_weight_field, device)
+            td_loss_weight = self._maybe_zero_td_weights_for_next_pad(
+                batch=batch,
+                td_loss_weight=td_loss_weight,
+                state_feature=self.config.state_feature,
+            )
+
+            with torch.no_grad():
+                next_values = self._predict_target_next_values(batch)
+                td_target = td_reward + targets_cfg.td_gamma * (1.0 - td_done) * next_values
+                td_target = td_target.clamp(
+                    min=targets_cfg.td_clip_min,
+                    max=targets_cfg.td_clip_max,
+                )
+
+            td_loss, _ = self._compute_weighted_ce_loss(
+                logits=logits,
+                targets=td_target,
+                bin_centers=bin_centers,
+                sample_weight=td_loss_weight,
+                loss_weight=targets_cfg.td_loss_weight,
+            )
+            per_sample_loss = per_sample_loss + td_loss
+            loss_dict["loss_td"] = float(td_loss.mean().detach().item())
+            loss_dict["td_target_mean"] = float(td_target.mean().detach().item())
+            loss_dict["td_loss_weight_mean"] = float(td_loss_weight.mean().detach().item())
+            loss_dict["td_loss_active"] = 1.0
+        elif mode_has_td:
+            loss_dict["loss_td"] = 0.0
+            loss_dict["td_loss_active"] = 0.0
 
         loss = per_sample_loss if reduction == "none" else per_sample_loss.mean()
-
-        loss_dict = {
-            "loss": float(loss.mean().detach().item())
-            if reduction == "none"
-            else float(loss.detach().item()),
-            "value_mae": float(value_mae.detach().item()),
-        }
-        if sample_weight is not None:
-            loss_dict["loss_weight_mean"] = float(sample_weight.mean().detach().item())
-            loss_dict["loss_weight_min"] = float(sample_weight.min().detach().item())
-            loss_dict["loss_weight_max"] = float(sample_weight.max().detach().item())
+        loss_dict["loss"] = float(loss.mean().detach().item()) if reduction == "none" else float(
+            loss.detach().item()
+        )
         return loss, loss_dict

@@ -2,10 +2,11 @@
 
 import builtins
 import datetime as dt
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import draccus
 from huggingface_hub import hf_hub_download
@@ -23,15 +24,70 @@ from lerobot.values.pistar06.configuration_pistar06 import Pistar06Config
 VALUE_TRAIN_CONFIG_NAME = "value_train_config.json"
 
 
+RISE_TD_MODES = frozenset({"rise_td", "rise_progress_td"})
+RISE_PROGRESS_MODES = frozenset({"rise_progress", "rise_progress_td"})
+
+
 @dataclass
 class ValueTargetsConfig:
+    mode: Literal["pistar06", "rise_progress", "rise_td", "rise_progress_td"] = "pistar06"
     success_field: str = "episode_success"
     default_success: str = "failure"
     length_scale_quantile: float = 0.8
     c_fail_coef: float = 1.0
     target_field: str = "observation.value_target"
+    progress_clip_min: float = -1.0
+    progress_clip_max: float = 1.0
+    progress_loss_weight: float = 1.0
+    td_gamma: float = 0.995
+    td_tau: float = 0.01
+    td_terminal_window: int = 10
+    td_success_reward: float = 1.0
+    td_failure_reward: float = -0.6
+    td_clip_min: float = -1.0
+    td_clip_max: float = 1.0
+    td_loss_weight: float = 1.0
+    td_start_step: int = 0
+    td_reward_field: str = "observation.td_reward"
+    td_done_field: str = "observation.td_done"
+    td_loss_weight_field: str = "observation.td_loss_weight"
 
     def validate(self) -> None:
+        valid_modes = {"pistar06", "rise_progress", "rise_td", "rise_progress_td"}
+        if self.mode not in valid_modes:
+            raise ValueError(f"'targets.mode' must be one of {sorted(valid_modes)}.")
+        if self.progress_clip_min >= self.progress_clip_max:
+            raise ValueError("'targets.progress_clip_min' must be < 'targets.progress_clip_max'.")
+        if self.td_clip_min >= self.td_clip_max:
+            raise ValueError("'targets.td_clip_min' must be < 'targets.td_clip_max'.")
+        if not 0.0 < self.td_gamma <= 1.0:
+            raise ValueError("'targets.td_gamma' must be within (0, 1].")
+        if not 0.0 < self.td_tau <= 1.0:
+            raise ValueError("'targets.td_tau' must be within (0, 1].")
+        if self.td_terminal_window < 0:
+            raise ValueError("'targets.td_terminal_window' must be non-negative.")
+        if self.td_loss_weight < 0:
+            raise ValueError("'targets.td_loss_weight' must be non-negative.")
+        if self.progress_loss_weight < 0:
+            raise ValueError("'targets.progress_loss_weight' must be non-negative.")
+        if self.td_start_step < 0:
+            raise ValueError("'targets.td_start_step' must be non-negative.")
+        if self.td_start_step > 0 and self.mode == "rise_td":
+            raise ValueError(
+                "'targets.td_start_step' > 0 is not supported for mode='rise_td' "
+                "(no progress loss during warmup)."
+            )
+        if self.td_start_step > 0 and self.mode != "rise_progress_td":
+            logging.warning(
+                "targets.td_start_step=%d is only meaningful for mode='rise_progress_td'; "
+                "current mode=%s.",
+                self.td_start_step,
+                self.mode,
+            )
+        for field_name in ("td_reward_field", "td_done_field", "td_loss_weight_field"):
+            field_value = getattr(self, field_name)
+            if not field_value.startswith("observation."):
+                raise ValueError(f"'targets.{field_name}' must start with 'observation.'.")
         normalized_default = normalize_episode_success_label(self.default_success)
         if normalized_default is None:
             raise ValueError("'targets.default_success' must be either 'success' or 'failure'.")
@@ -116,6 +172,29 @@ class ValueTrainPipelineConfig(HubMixin):
             )
 
         self.targets.validate()
+
+        if self.targets.mode in RISE_PROGRESS_MODES and self.value is not None:
+            if self.value.bin_max < 1.0:
+                logging.warning(
+                    "targets.mode=%s with value.bin_max=%s may clip expert progress targets "
+                    "above bin_max. Consider setting --value.bin_min=-1.0 --value.bin_max=1.0.",
+                    self.targets.mode,
+                    self.value.bin_max,
+                )
+
+        if self.targets.mode in RISE_TD_MODES and self.value is not None:
+            if self.value.bin_min > self.targets.td_clip_min or self.value.bin_max < self.targets.td_clip_max:
+                logging.warning(
+                    "targets.mode=%s with value.bin range [%.3f, %.3f] may clip TD targets "
+                    "outside [%.3f, %.3f]. Consider setting --value.bin_min=-1.0 --value.bin_max=1.0.",
+                    self.targets.mode,
+                    self.value.bin_min,
+                    self.value.bin_max,
+                    self.targets.td_clip_min,
+                    self.targets.td_clip_max,
+                )
+            if isinstance(self.value, Pistar06Config):
+                self.value._observation_delta_indices = [0, 1]
 
         if hasattr(self.value, "target_key"):
             self.value.target_key = self.targets.target_field

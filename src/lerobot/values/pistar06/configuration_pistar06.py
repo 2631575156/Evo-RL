@@ -70,6 +70,7 @@ class Pistar06Config(PreTrainedConfig):
             "ACTION": NormalizationMode.IDENTITY,
         }
     )
+    _observation_delta_indices: list[int] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -164,8 +165,8 @@ class Pistar06Config(PreTrainedConfig):
         )
 
     @property
-    def observation_delta_indices(self) -> None:
-        return None
+    def observation_delta_indices(self) -> list[int] | None:
+        return self._observation_delta_indices
 
     @property
     def action_delta_indices(self) -> None:

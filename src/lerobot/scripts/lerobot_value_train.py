@@ -14,7 +14,7 @@ from termcolor import colored
 from torch.optim import Optimizer
 
 from lerobot.configs import parser
-from lerobot.configs.value_train import ValueTrainPipelineConfig
+from lerobot.configs.value_train import RISE_TD_MODES, ValueTrainPipelineConfig
 from lerobot.datasets.factory import make_dataset
 from lerobot.datasets.sampler import EpisodeAwareSampler
 from lerobot.datasets.trajectory_typed_dataset import resolve_sampler_episode_indices
@@ -151,6 +151,30 @@ def value_train(
         rename_map=cfg.rename_map,
     )
 
+    if is_main_process:
+        logging.info(
+            "Value target mode=%s progress_clip=[%.3f, %.3f] progress_loss_weight=%.3f",
+            cfg.targets.mode,
+            cfg.targets.progress_clip_min,
+            cfg.targets.progress_clip_max,
+            cfg.targets.progress_loss_weight,
+        )
+        if cfg.targets.mode in RISE_TD_MODES:
+            logging.info(
+                "TD settings gamma=%.4f tau=%.4f terminal_window=%d "
+                "success_reward=%.3f failure_reward=%.3f clip=[%.3f, %.3f] td_loss_weight=%.3f "
+                "td_start_step=%d",
+                cfg.targets.td_gamma,
+                cfg.targets.td_tau,
+                cfg.targets.td_terminal_window,
+                cfg.targets.td_success_reward,
+                cfg.targets.td_failure_reward,
+                cfg.targets.td_clip_min,
+                cfg.targets.td_clip_max,
+                cfg.targets.td_loss_weight,
+                cfg.targets.td_start_step,
+            )
+
     value_target_raw_batch_hook = None
     if has_method(value_model, "build_training_raw_batch_hook"):
         value_target_raw_batch_hook = value_model.build_training_raw_batch_hook(
@@ -248,6 +272,7 @@ def value_train(
     value_model, optimizer, dataloader, lr_scheduler = accelerator.prepare(
         value_model, optimizer, dataloader, lr_scheduler
     )
+
     dl_iter = cycle(dataloader)
 
     value_model.train()
@@ -297,6 +322,19 @@ def value_train(
                 logged_first_prompt = True
 
         train_tracker.dataloading_s = time.perf_counter() - start_time
+
+        unwrapped_value_model = accelerator.unwrap_model(value_model, keep_fp32_wrapper=True)
+        if has_method(unwrapped_value_model, "set_training_step"):
+            unwrapped_value_model.set_training_step(step)
+        if (
+            cfg.targets.mode in RISE_TD_MODES
+            and step >= cfg.targets.td_start_step
+            and has_method(unwrapped_value_model, "init_target_model")
+            and unwrapped_value_model.target_model is None
+        ):
+            unwrapped_value_model.init_target_model()
+            if is_main_process:
+                logging.info("Initialized TD target network at step %d.", step)
 
         train_tracker, output_dict = update_policy(
             train_tracker,

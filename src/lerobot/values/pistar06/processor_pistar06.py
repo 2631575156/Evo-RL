@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -26,6 +26,8 @@ from lerobot.processor.converters import policy_action_to_transition, transition
 from lerobot.processor.core import EnvTransition, TransitionKey
 from lerobot.utils.constants import (
     OBS_IMAGES,
+    OBS_LANGUAGE_ATTENTION_MASK,
+    OBS_LANGUAGE_TOKENS,
     OBS_STATE,
     POLICY_POSTPROCESSOR_DEFAULT_NAME,
     POLICY_PREPROCESSOR_DEFAULT_NAME,
@@ -34,6 +36,17 @@ from lerobot.values.pistar06.configuration_pistar06 import Pistar06Config
 
 PISTAR06_IMAGES_KEY = "observation.pistar06.images"
 PISTAR06_IMAGE_MASK_KEY = "observation.pistar06.image_attention_mask"
+PISTAR06_NEXT_IMAGES_KEY = "observation.pistar06.next_images"
+PISTAR06_NEXT_IMAGE_MASK_KEY = "observation.pistar06.next_image_attention_mask"
+PISTAR06_NEXT_LANGUAGE_TOKENS = "observation.pistar06.next_language_tokens"
+PISTAR06_NEXT_LANGUAGE_ATTENTION_MASK = "observation.pistar06.next_language_attention_mask"
+
+
+def _select_observation_time(obs_tensor: Tensor, time_index: int = 0) -> Tensor:
+    tensor = torch.as_tensor(obs_tensor)
+    if tensor.ndim >= 2 and tensor.shape[1] == 2:
+        return tensor[:, time_index]
+    return tensor
 
 
 def _pad_last_dim(vector: Tensor, new_dim: int) -> Tensor:
@@ -90,6 +103,7 @@ class Pistar06PrepareTaskPromptProcessorStep(ProcessorStep):
             state = observation[self.state_feature]
             if not isinstance(state, Tensor):
                 state = torch.as_tensor(state)
+            state = _select_observation_time(state, time_index=0)
 
             if state.ndim == 1:
                 state = state.unsqueeze(0)
@@ -132,10 +146,12 @@ class Pistar06PrepareTaskPromptProcessorStep(ProcessorStep):
 @dataclass
 class Pistar06PrepareImagesProcessorStep(ProcessorStep):
     camera_features: list[str]
+    prepare_next_state: bool = False
 
     def get_config(self) -> dict[str, Any]:
         return {
             "camera_features": self.camera_features,
+            "prepare_next_state": self.prepare_next_state,
         }
 
     @staticmethod
@@ -152,10 +168,16 @@ class Pistar06PrepareImagesProcessorStep(ProcessorStep):
             f"Got camera batch with shape={tuple(img_batch.shape)}."
         )
 
-    def _process_camera_batch(self, img_batch: Tensor) -> Tensor:
+    def _process_camera_batch(self, img_batch: Tensor, *, time_index: int = 0) -> Tensor:
+        img_batch = _select_observation_time(torch.as_tensor(img_batch), time_index=time_index)
         return self._to_bchw(img_batch).detach().to(dtype=torch.float32)
 
-    def _prepare_images(self, observation: dict[str, Any]) -> tuple[Tensor, Tensor]:
+    def _prepare_images(
+        self,
+        observation: dict[str, Any],
+        *,
+        time_index: int = 0,
+    ) -> tuple[Tensor, Tensor]:
         present_img_keys = [key for key in self.camera_features if key in observation]
         if len(present_img_keys) == 0:
             raise ValueError(
@@ -163,14 +185,14 @@ class Pistar06PrepareImagesProcessorStep(ProcessorStep):
                 f"expected={self.camera_features} batch_keys={list(observation.keys())}"
             )
 
-        reference_img = self._process_camera_batch(torch.as_tensor(observation[present_img_keys[0]]))
+        reference_img = self._process_camera_batch(observation[present_img_keys[0]], time_index=time_index)
         bsize = reference_img.shape[0]
         image_tensors: list[Tensor] = []
         image_masks: list[Tensor] = []
 
         for key in self.camera_features:
             if key in observation:
-                img = self._process_camera_batch(torch.as_tensor(observation[key]))
+                img = self._process_camera_batch(observation[key], time_index=time_index)
                 if img.shape[0] != bsize:
                     raise ValueError(
                         f"Mismatched batch size across cameras. Camera '{key}' has {img.shape[0]}, expected {bsize}."
@@ -194,9 +216,132 @@ class Pistar06PrepareImagesProcessorStep(ProcessorStep):
         transition = transition.copy()
         observation = dict(transition.get(TransitionKey.OBSERVATION) or {})
 
-        images, image_attention_mask = self._prepare_images(observation)
+        images, image_attention_mask = self._prepare_images(observation, time_index=0)
         observation[PISTAR06_IMAGES_KEY] = images.to(dtype=torch.float32)
         observation[PISTAR06_IMAGE_MASK_KEY] = image_attention_mask.to(dtype=torch.bool)
+
+        if self.prepare_next_state:
+            next_images, next_image_attention_mask = self._prepare_images(observation, time_index=1)
+            observation[PISTAR06_NEXT_IMAGES_KEY] = next_images.to(dtype=torch.float32)
+            observation[PISTAR06_NEXT_IMAGE_MASK_KEY] = next_image_attention_mask.to(dtype=torch.bool)
+
+        transition[TransitionKey.OBSERVATION] = observation
+        return transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+
+@ProcessorStepRegistry.register(name="pistar06_prepare_next_value_inputs")
+@dataclass
+class Pistar06PrepareNextValueInputsProcessorStep(ProcessorStep):
+    task_key: str = "task"
+    include_state_in_prompt: bool = True
+    state_feature: str = OBS_STATE
+    max_state_dim: int = 32
+    state_discretization_bins: int = 256
+    tokenizer_name: str | None = None
+    tokenizer_max_length: int = 200
+    padding_side: str = "right"
+    padding: str = "max_length"
+    truncation: bool = True
+    _tokenizer: Any = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        from lerobot.processor.tokenizer_processor import _from_pretrained_prefer_cache
+
+        if self.tokenizer_name is None:
+            raise ValueError("'tokenizer_name' must be provided for next-state tokenization.")
+        from transformers import AutoTokenizer
+
+        self._tokenizer = _from_pretrained_prefer_cache(AutoTokenizer, self.tokenizer_name)
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "task_key": self.task_key,
+            "include_state_in_prompt": self.include_state_in_prompt,
+            "state_feature": self.state_feature,
+            "max_state_dim": self.max_state_dim,
+            "state_discretization_bins": self.state_discretization_bins,
+            "tokenizer_name": self.tokenizer_name,
+            "tokenizer_max_length": self.tokenizer_max_length,
+            "padding_side": self.padding_side,
+            "padding": self.padding,
+            "truncation": self.truncation,
+        }
+
+    def _build_prompts(self, observation: dict[str, Any], complementary_data: dict[str, Any]) -> list[str]:
+        if self.task_key not in complementary_data:
+            raise KeyError(f"Missing task field '{self.task_key}' in complementary data.")
+        tasks_raw = complementary_data[self.task_key]
+        if isinstance(tasks_raw, str):
+            tasks = [tasks_raw]
+        elif isinstance(tasks_raw, Sequence) and all(isinstance(task, str) for task in tasks_raw):
+            tasks = list(tasks_raw)
+        else:
+            raise TypeError(
+                f"Expected task field '{self.task_key}' as sequence of strings, got {type(tasks_raw)}."
+            )
+
+        prompts: list[str] = []
+        if self.include_state_in_prompt:
+            if self.state_feature not in observation:
+                raise KeyError(
+                    f"Missing state feature '{self.state_feature}' while include_state_in_prompt=True."
+                )
+            state = observation[self.state_feature]
+            if not isinstance(state, Tensor):
+                state = torch.as_tensor(state)
+            state = _select_observation_time(state, time_index=1)
+
+            if state.ndim == 1:
+                state = state.unsqueeze(0)
+            if state.ndim != 2:
+                raise ValueError(
+                    f"Expected next state tensor with shape [B, D], got {tuple(state.shape)} "
+                    f"for feature '{self.state_feature}'."
+                )
+
+            state = state.detach().to(dtype=torch.float32, device="cpu")
+            state = _pad_last_dim(state, self.max_state_dim)
+            state_np = state.numpy()
+            bins = np.linspace(-1.0, 1.0, self.state_discretization_bins + 1, dtype=np.float32)[:-1]
+            discretized_state = np.digitize(state_np, bins=bins) - 1
+
+            if discretized_state.shape[0] != len(tasks):
+                raise ValueError(
+                    f"Task count ({len(tasks)}) does not match next state batch size "
+                    f"({discretized_state.shape[0]})."
+                )
+
+            for i, task in enumerate(tasks):
+                cleaned_task = Pistar06PrepareTaskPromptProcessorStep._clean_prompt(task)
+                state_str = " ".join(map(str, discretized_state[i].tolist()))
+                prompts.append(f"Task: {cleaned_task}, State: {state_str}\nValue: ")
+        else:
+            prompts = [
+                f"Task: {Pistar06PrepareTaskPromptProcessorStep._clean_prompt(task)}\nValue: " for task in tasks
+            ]
+        return prompts
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        transition = transition.copy()
+        observation = dict(transition.get(TransitionKey.OBSERVATION) or {})
+        complementary_data = dict(transition.get(TransitionKey.COMPLEMENTARY_DATA) or {})
+
+        prompts = self._build_prompts(observation, complementary_data)
+        tokenized = self._tokenizer(
+            prompts,
+            max_length=self.tokenizer_max_length,
+            padding=self.padding,
+            truncation=self.truncation,
+            padding_side=self.padding_side,
+            return_tensors="pt",
+        )
+        observation[PISTAR06_NEXT_LANGUAGE_TOKENS] = tokenized["input_ids"]
+        observation[PISTAR06_NEXT_LANGUAGE_ATTENTION_MASK] = tokenized["attention_mask"].to(dtype=torch.bool)
 
         transition[TransitionKey.OBSERVATION] = observation
         return transition
@@ -217,6 +362,10 @@ def make_pistar06_pre_post_processors(
     camera_features = list(config.camera_features)
     if not camera_features:
         camera_features = [k for k in (config.input_features or {}) if k.startswith(OBS_IMAGES)]
+
+    prepare_next_state = (
+        config.observation_delta_indices is not None and len(config.observation_delta_indices) >= 2
+    )
 
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map={}),
@@ -241,9 +390,24 @@ def make_pistar06_pre_post_processors(
             padding="max_length",
             truncation=True,
         ),
-        Pistar06PrepareImagesProcessorStep(camera_features=camera_features),
-        DeviceProcessorStep(device=config.device),
+        Pistar06PrepareImagesProcessorStep(
+            camera_features=camera_features,
+            prepare_next_state=prepare_next_state,
+        ),
     ]
+    if prepare_next_state:
+        input_steps.append(
+            Pistar06PrepareNextValueInputsProcessorStep(
+                task_key=config.task_field,
+                include_state_in_prompt=config.include_state_in_prompt,
+                state_feature=config.state_feature,
+                max_state_dim=config.max_state_dim,
+                state_discretization_bins=config.state_discretization_bins,
+                tokenizer_name=config.tokenizer_repo_id,
+                tokenizer_max_length=config.tokenizer_max_length,
+            )
+        )
+    input_steps.append(DeviceProcessorStep(device=config.device))
 
     output_steps: list[ProcessorStep] = [
         DeviceProcessorStep(device="cpu"),
