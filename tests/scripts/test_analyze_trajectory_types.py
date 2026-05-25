@@ -30,6 +30,7 @@ from analyze_trajectory_types import (  # noqa: E402
     format_episode_list_report,
     format_json_report,
     format_text_report,
+    sample_episodes_by_type,
 )
 
 
@@ -130,3 +131,45 @@ def test_format_episode_list_report(tmp_path: Path):
     assert "expert" in listing
     assert "episode_index=[0]" in listing
     assert "episode_index=[2]" in listing or "episode_index preview" in listing
+
+
+def test_sample_episodes_by_type_with_seed():
+    grouped = {
+        "expert": list(range(20)),
+        "intervention": [100, 101, 102],
+        "autonomous": [200],
+    }
+
+    sampled_a = sample_episodes_by_type(grouped, sample_num=5, seed=42)
+    sampled_b = sample_episodes_by_type(grouped, sample_num=5, seed=42)
+
+    assert sampled_a == sampled_b
+    assert len(sampled_a["expert"]) == 5
+    assert len(sampled_a["intervention"]) == 3
+    assert len(sampled_a["autonomous"]) == 1
+    assert sampled_a["expert"] == sorted(sampled_a["expert"])
+    assert set(sampled_a["expert"]).issubset(set(grouped["expert"]))
+
+
+def test_format_episode_list_report_sampled(tmp_path: Path):
+    dataset_root = tmp_path / "dataset"
+    _write_minimal_dataset(dataset_root)
+    report = build_trajectory_report(dataset_root)
+    sampled = sample_episodes_by_type(report["episodes_by_type"], sample_num=1, seed=0)
+
+    listing = format_episode_list_report(report, sampled=sampled)
+    assert "random sample" in listing
+    assert "sampled=1" in listing
+    assert "episode_index=" in listing
+
+
+def test_format_json_report_includes_sampled(tmp_path: Path):
+    dataset_root = tmp_path / "dataset"
+    _write_minimal_dataset(dataset_root)
+    report = build_trajectory_report(dataset_root)
+    sampled = sample_episodes_by_type(report["episodes_by_type"], sample_num=1, seed=0)
+
+    payload = json.loads(format_json_report(report, sampled_episodes_by_type=sampled))
+    assert "sampled_episodes_by_type" in payload
+    assert payload["episodes_by_type"]["expert"] == [0]
+    assert set(payload["sampled_episodes_by_type"]["expert"]).issubset({0})

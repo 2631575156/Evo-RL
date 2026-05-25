@@ -6,12 +6,16 @@ accelerate launch \
 --value.freeze_language_model=false \
 --value.freeze_vision_encoder=false \
 --targets.length_scale_quantile=0.9 \
+--value.optimizer_lr=2.5e-5 \
+--value.scheduler_warmup_steps=2000 \
+--value.scheduler_decay_steps=50000 \
+--value.scheduler_decay_lr=2e-6 \
 --batch_size=16 --steps=50000 \
 --save_freq=5000 \
 --save_checkpoint=true  \
 --wandb.enable=true  \
 --wandb.disable_artifact=true  \
---job_name=value_socks6000_unfreeze_all_b16_gpu8 \
+--job_name=value_socks6000_unfreeze_all_b16_gpu8_lr_full \
 --dataset.repo_id=noetix/socks6000  \
 --dataset.root=/mnt/data2/datasets/lerobot_socks_sft3000_auto1300_vr800/  \
---output_dir=outputs/value_train/value_socks6000_unfreeze_all_b16_gpu8 
+--output_dir=outputs/value_train/value_socks6000_unfreeze_all_b16_gpu8_lr_full  
