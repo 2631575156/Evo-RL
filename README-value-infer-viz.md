@@ -1,34 +1,26 @@
 # Value Indicator 可视化
 
-目标：用指定 checkpoint 对指定 episode 做 value / indicator 可视化，并且不修改原始数据集。
+目标：用指定 checkpoint 对指定 episode 做 value / indicator 可视化。
 
-原始数据集不要直接跑 `lerobot-value-infer`，因为它会把 value / advantage / indicator 写回 `--dataset.root`。先复制一份工作副本，再对副本操作。
+## Viz 只读模式（推荐）
 
-## 1. 准备副本
+当 `--viz.enable=true` 时，默认 **不写回** `--dataset.root` 下的 parquet / `meta/info.json`：
 
-```bash
-cd /mnt/data1/ljh/Evo-RL
-
-ORIG=/mnt/data1/ljh/dataset/lerobot_socks_short1400_v3
-WORK=/mnt/data2/ljh_acp_outputs/viz_work/lerobot_socks_short1400_v3_ep0
-OUT=/mnt/data2/ljh_acp_outputs/value_viz_socks_ep0_ckpt012000
-
-mkdir -p "$(dirname "$WORK")"
-cp -a --reflink=auto "$ORIG" "$WORK"
-```
-
-## 2. 运行可视化
-
-当前 parquet `data/chunk-000/file-000.parquet` 只包含 `episode_index=0`，所以这里指定 episode 0。
+- 推理结果仅保留在内存中，用于生成 overlay 视频
+- 可直接对**原始数据集**运行，无需复制副本
+- 未指定 `--dataset.episodes` 时，会自动只对 `--viz.episodes` 指定的 episode 做推理
 
 ```bash
-CUDA_VISIBLE_DEVICES=3 lerobot-value-infer \
-  --dataset.repo_id=local/lerobot_socks_short1400_v3_ep0_viz \
-  --dataset.root="$WORK" \
-  --dataset.episodes='[0]' \
+cd /path/to/Evo-RL
+
+ORIG=/path/to/original_dataset
+OUT=/path/to/output_dir
+
+CUDA_VISIBLE_DEVICES=0 lerobot-value-infer \
+  --dataset.repo_id=local/my_dataset \
+  --dataset.root="$ORIG" \
   --dataset.download_videos=false \
-  --inference.checkpoint_path=/mnt/data2/ljh_acp_outputs/value_train_socks_sft_400_rl10K_400_retry/checkpoints/012000/pretrained_model \
-  --inference.checkpoint_ref=last \
+  --inference.checkpoint_path=/path/to/checkpoints/012000/pretrained_model \
   --runtime.device=cuda \
   --runtime.batch_size=64 \
   --acp.enable=true \
@@ -38,41 +30,66 @@ CUDA_VISIBLE_DEVICES=3 lerobot-value-infer \
   --acp.advantage_field=complementary_info.advantage_ckpt012000 \
   --acp.indicator_field=complementary_info.acp_indicator_ckpt012000 \
   --viz.enable=true \
-  --viz.episodes=0 \
+  --viz.episodes=0,5,12 \
   --viz.video_key=observation.images.base \
   --viz.overwrite=true \
   --output_dir="$OUT" \
-  --job_name=value_viz_socks_ep0_ckpt012000
+  --job_name=value_viz_ckpt012000
+```
+
+说明：`acp.*_field` 名称在此模式下仅作为内存列名，**不会**写入 parquet。
+
+### 可视化 overlay 内容
+
+默认（仅 `--viz.enable=true`）在相机画面上叠加 **value 曲线**。
+
+可选开关：
+
+```bash
+--viz.advantages    # 额外绘制 advantage 曲线，并在其 band 内显示 y=0 零线
+--viz.indicator     # 额外绘制 ACP indicator 曲线
+```
+
+示例：
+
+```bash
+  --viz.enable=true \
+  --viz.episodes=0,5,12 \
+  --viz.advantages \
+  --viz.indicator \
 ```
 
 输出位置：
 
 ```bash
-/mnt/data2/ljh_acp_outputs/value_viz_socks_ep0_ckpt012000/value/viz/
+$OUT/value/viz/
 ```
+
+## 推理 + 写回 + 可视化
+
+若 pipeline 需要同时将 value / advantage / indicator 写回数据集，显式开启：
+
+```bash
+--viz.enable=true \
+--inference.write_to_dataset=true
+```
+
+此模式下仍建议对数据集副本操作，避免污染原始数据。
 
 ## 多相机版本
 
-如果想看三路相机，把上面命令里的：
-
 ```bash
---viz.video_key=observation.images.base \
-```
-
-换成：
-
-```bash
---viz.video_keys=observation.images.base,observation.images.left_wrist,observation.images.right_wrist \
+--viz.video_keys=observation.images.base,observation.images.left_wrist,observation.images.right_wrist
 ```
 
 ## 只重新导出视频
 
-如果 `$WORK` 已经跑过推理，后面只是改了可视化样式，可以跳过 checkpoint 推理：
+若数据集中已有 value / advantage / indicator 字段，可跳过 checkpoint 推理：
 
 ```bash
-CUDA_VISIBLE_DEVICES=3 lerobot-value-infer \
-  --dataset.repo_id=local/lerobot_socks_short1400_v3_ep0_viz \
-  --dataset.root="$WORK" \
+CUDA_VISIBLE_DEVICES=0 lerobot-value-infer \
+  --dataset.repo_id=local/my_dataset \
+  --dataset.root="$ORIG" \
   --dataset.episodes='[0]' \
   --dataset.download_videos=false \
   --inference.reuse_existing_value_field=true \
@@ -84,7 +101,15 @@ CUDA_VISIBLE_DEVICES=3 lerobot-value-infer \
   --viz.episodes=0 \
   --viz.video_key=observation.images.base \
   --viz.overwrite=true \
-  --output_dir="$OUT" \
-  --job_name=value_viz_socks_ep0_ckpt012000_viz_only
+  --output_dir="$OUT"
 ```
 
+## 可选：使用数据集副本
+
+若希望 infer+写回与 viz 在同一份副本上完成，可先复制：
+
+```bash
+WORK=/path/to/dataset_copy
+cp -a --reflink=auto "$ORIG" "$WORK"
+# 然后对 $WORK 运行，并按需加 --inference.write_to_dataset=true
+```

@@ -37,9 +37,11 @@ from lerobot.datasets.utils import load_info, write_info
 from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.scripts.value_infer_viz import (
     _export_overlay_videos,
+    _parse_episodes_arg,
 )
 from lerobot.utils.constants import (
     CHECKPOINTS_DIR,
+    HF_LEROBOT_HOME,
     LAST_CHECKPOINT_LINK,
     PRETRAINED_MODEL_DIR,
 )
@@ -130,6 +132,50 @@ def _resolve_pretrained_model_dir(checkpoint_path: str, checkpoint_ref: str) -> 
     raise FileNotFoundError(
         f"Could not resolve pretrained model directory from checkpoint_path={path} checkpoint_ref={checkpoint_ref}."
     )
+
+
+def _resolve_dataset_root(cfg: ValueInferencePipelineConfig) -> Path:
+    if cfg.dataset.root is not None:
+        return Path(cfg.dataset.root).expanduser().resolve()
+    return (HF_LEROBOT_HOME / cfg.dataset.repo_id).resolve()
+
+
+def _resolve_inference_episodes(cfg: ValueInferencePipelineConfig, *, total_episodes: int) -> list[int] | None:
+    if cfg.dataset.episodes is not None:
+        return cfg.dataset.episodes
+    if cfg.viz.enable and not cfg.inference.write_to_dataset:
+        if cfg.viz.episodes.strip().lower() == "all":
+            return None
+        return _parse_episodes_arg(cfg.viz.episodes, total_episodes)
+    return None
+
+
+def _apply_inference_episode_resolution(cfg: ValueInferencePipelineConfig) -> None:
+    if cfg.dataset.episodes is not None:
+        return
+
+    dataset_root = _resolve_dataset_root(cfg)
+    if not (dataset_root / "meta" / "info.json").is_file():
+        raise FileNotFoundError(f"LeRobot layout requires meta/info.json under {dataset_root}")
+
+    total_episodes = int(load_info(dataset_root)["total_episodes"])
+    resolved_episodes = _resolve_inference_episodes(cfg, total_episodes=total_episodes)
+    if resolved_episodes is None:
+        return
+
+    cfg.dataset.episodes = resolved_episodes
+    logging.info(
+        "Aligned inference episodes to viz.episodes=%s -> dataset.episodes=%s",
+        cfg.viz.episodes,
+        resolved_episodes,
+    )
+
+
+def _sync_columns_to_hf_dataset(dataset: LeRobotDataset, columns: dict[str, np.ndarray]) -> None:
+    for field, values in columns.items():
+        if field in dataset.hf_dataset.column_names:
+            dataset.hf_dataset = dataset.hf_dataset.remove_columns([field])
+        dataset.hf_dataset = dataset.hf_dataset.add_column(field, values.tolist())
 
 
 def _load_dataset_distributed(cfg: ValueInferencePipelineConfig, accelerator: Accelerator) -> LeRobotDataset:
@@ -451,6 +497,8 @@ def _export_visualization_outputs(
         vcodec=cfg.viz.vcodec,
         frame_storage_mode=cfg.viz.frame_storage_mode,
         smooth_window=cfg.viz.smooth_window,
+        show_advantages=cfg.viz.advantages,
+        show_indicator=cfg.viz.indicator,
     )
     logging.info("Exported %d overlay videos to %s", len(written_videos), viz_output_dir)
     return [str(path) for path in written_videos]
@@ -464,6 +512,8 @@ def run_value_inference_pipeline(
 
     accelerator = _create_accelerator(cfg, accelerator)
     output_dir, device = _init_runtime(cfg, accelerator)
+
+    _apply_inference_episode_resolution(cfg)
 
     dataset = _load_dataset_distributed(cfg, accelerator)
     raw_frames = dataset.hf_dataset.with_format(None)
@@ -502,6 +552,7 @@ def run_value_inference_pipeline(
             "value_field": cfg.acp.value_field,
             "acp_enabled": False,
             "value_inference_skipped": True,
+            "dataset_write_skipped": not cfg.inference.write_to_dataset,
             "indicator_positive_ratio": None,
             "thresholds": None,
             "viz_outputs": viz_outputs,
@@ -671,20 +722,18 @@ def run_value_inference_pipeline(
             feature_infos[cfg.acp.advantage_field] = {"dtype": "float32", "shape": (1,), "names": None}
             feature_infos[cfg.acp.indicator_field] = {"dtype": "int64", "shape": (1,), "names": None}
 
-        _write_columns_in_place(
-            dataset_root=Path(dataset.root),
-            absolute_indices=absolute_indices,
-            columns=columns,
-            feature_infos=feature_infos,
-        )
+        if cfg.inference.write_to_dataset:
+            _write_columns_in_place(
+                dataset_root=Path(dataset.root),
+                absolute_indices=absolute_indices,
+                columns=columns,
+                feature_infos=feature_infos,
+            )
+            logging.info("Wrote value annotations to dataset root: %s", dataset.root)
+        else:
+            logging.info("Skipping dataset write (viz/read-only mode).")
 
-        logging.info("Wrote value annotations to dataset root: %s", dataset.root)
-
-        # Sync computed columns into the in-memory hf_dataset so viz can read them
-        for field, values in columns.items():
-            if field in dataset.hf_dataset.column_names:
-                dataset.hf_dataset = dataset.hf_dataset.remove_columns([field])
-            dataset.hf_dataset = dataset.hf_dataset.add_column(field, values.tolist())
+        _sync_columns_to_hf_dataset(dataset, columns)
 
         viz_outputs: list[str] = []
         if cfg.viz.enable:
@@ -698,6 +747,7 @@ def run_value_inference_pipeline(
             "value_field": cfg.acp.value_field,
             "acp_enabled": bool(cfg.acp.enable),
             "value_inference_skipped": False,
+            "dataset_write_skipped": not cfg.inference.write_to_dataset,
             "indicator_positive_ratio": indicator_positive_ratio,
             "thresholds": thresholds,
             "viz_outputs": viz_outputs,

@@ -344,6 +344,7 @@ if [[ "$SKIP_INFER" -eq 0 ]]; then
     --runtime.batch_size="$INFER_BATCH_SIZE"
     --acp.enable=false
     --acp.value_field=complementary_info.value
+    --inference.write_to_dataset=true
     --viz.enable=true
     --viz.episodes="$VIZ_EPISODES"
     --viz.video_key="$VIZ_VIDEO_KEY"

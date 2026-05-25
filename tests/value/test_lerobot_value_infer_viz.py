@@ -98,6 +98,8 @@ def test_export_overlay_videos_uses_episode_index_for_subset_alignment(monkeypat
         frame_storage_mode,
         temp_dir_root,
         smooth_window=1,
+        show_advantages=False,
+        show_indicator=False,
     ):
         assert isinstance(src, Path)
         assert isinstance(dst, Path)
@@ -151,6 +153,8 @@ def test_export_overlay_videos_passes_disk_storage_mode(monkeypatch, tmp_path: P
         frame_storage_mode,
         temp_dir_root,
         smooth_window=1,
+        show_advantages=False,
+        show_indicator=False,
     ):
         assert isinstance(episode_timestamps_s, np.ndarray)
         assert tolerance_s > 0
@@ -195,6 +199,138 @@ def test_get_episode_value_bounds_returns_episode_min_max():
     assert np.isclose(y_max, -0.3)
 
 
+def test_allocate_chart_bands():
+    assert value_infer_viz._allocate_chart_bands(False, False) == {"value": (0.00, 1.00)}
+    assert value_infer_viz._allocate_chart_bands(True, False)["advantage"] == (0.65, 0.98)
+    assert value_infer_viz._allocate_chart_bands(False, True)["indicator"] == (0.72, 0.98)
+    both = value_infer_viz._allocate_chart_bands(True, True)
+    assert both["value"] == (0.00, 0.50)
+    assert both["advantage"] == (0.52, 0.74)
+    assert both["indicator"] == (0.76, 0.98)
+
+
+def test_get_episode_advantage_bounds_includes_zero():
+    y_min, y_max = value_infer_viz._get_episode_advantage_bounds(np.array([0.1, 0.5, 0.3], dtype=np.float32))
+    assert y_min <= 0.0
+    assert y_max >= 0.5
+
+    y_min, y_max = value_infer_viz._get_episode_advantage_bounds(np.array([-0.4, -0.2], dtype=np.float32))
+    assert y_min <= -0.4
+    assert y_max >= 0.0
+
+
+def test_draw_overlay_respects_show_flags(monkeypatch):
+    captured_texts: list[str] = []
+
+    class _FakeDraw:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def line(self, *args, **kwargs):
+            return None
+
+        def ellipse(self, *args, **kwargs):
+            return None
+
+        def rectangle(self, *args, **kwargs):
+            return None
+
+        def text(self, xy, text, **kwargs):
+            captured_texts.append(str(text))
+
+        def textbbox(self, xy, text, **kwargs):
+            text = str(text)
+            return (0, 0, len(text) * 8, 12)
+
+    monkeypatch.setattr(value_infer_viz.ImageDraw, "Draw", _FakeDraw)
+
+    frame = Image.new("RGB", (640, 480), color=(20, 20, 20))
+    values = np.array([-0.5, -0.3], dtype=np.float32)
+    advantages = np.array([0.1, -0.2], dtype=np.float32)
+    indicators = np.array([0, 1], dtype=np.int64)
+
+    value_infer_viz._draw_overlay(
+        frame,
+        values,
+        1,
+        y_min=-0.5,
+        y_max=-0.3,
+        advantages=advantages,
+        indicators=indicators,
+        show_advantages=False,
+        show_indicator=False,
+    )
+    assert "value" in captured_texts
+    assert "advantage" not in captured_texts
+    assert "indicator" not in captured_texts
+    assert all("indicator" not in text for text in captured_texts if text.startswith("value "))
+
+    captured_texts.clear()
+    value_infer_viz._draw_overlay(
+        frame,
+        values,
+        1,
+        y_min=-0.5,
+        y_max=-0.3,
+        advantages=advantages,
+        indicators=indicators,
+        show_advantages=True,
+        show_indicator=True,
+        adv_y_min=-0.2,
+        adv_y_max=0.1,
+    )
+    assert "advantage" in captured_texts
+    assert "indicator" in captured_texts
+    assert any("advantage" in text for text in captured_texts if "|" in text)
+    assert any("indicator" in text for text in captured_texts if "|" in text)
+
+
+def test_export_overlay_videos_passes_show_flags(monkeypatch, tmp_path: Path):
+    dataset = _FakeDataset()
+    captured: dict[str, bool] = {}
+
+    def _fake_export_single_episode(
+        src,
+        dst,
+        ep_values,
+        ep_advantages,
+        ep_indicators,
+        episode_timestamps_s,
+        fps,
+        vcodec,
+        tolerance_s,
+        video_backend,
+        frame_storage_mode,
+        temp_dir_root,
+        smooth_window=1,
+        show_advantages=False,
+        show_indicator=False,
+    ):
+        captured["show_advantages"] = show_advantages
+        captured["show_indicator"] = show_indicator
+        return dst
+
+    monkeypatch.setattr(value_infer_viz, "_export_single_episode", _fake_export_single_episode)
+
+    value_infer_viz._export_overlay_videos(
+        dataset=dataset,
+        value_field="complementary_info.value",
+        advantage_field="complementary_info.advantage",
+        indicator_field="complementary_info.acp_indicator",
+        viz_episodes="all",
+        video_key=None,
+        video_keys=None,
+        output_dir=tmp_path,
+        overwrite=True,
+        vcodec="libsvtav1",
+        show_advantages=True,
+        show_indicator=True,
+    )
+
+    assert captured["show_advantages"] is True
+    assert captured["show_indicator"] is True
+
+
 def test_reuse_existing_value_field_does_not_require_checkpoint_path():
     cfg = ValueInferencePipelineConfig(
         dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo"),
@@ -208,6 +344,203 @@ def test_reuse_existing_value_field_does_not_require_checkpoint_path():
 
     cfg.validate()
     assert cfg.inference.checkpoint_path == ""
+
+
+def test_reuse_existing_value_field_does_not_require_checkpoint_path():
+    cfg = ValueInferencePipelineConfig(
+        dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo"),
+        inference=ValueInferenceCheckpointConfig(
+            checkpoint_path="",
+            reuse_existing_value_field=True,
+        ),
+        acp=ValueInferenceACPConfig(enable=False),
+        viz=ValueInferenceVizConfig(enable=False),
+    )
+
+    cfg.validate()
+    assert cfg.inference.checkpoint_path == ""
+    assert cfg.inference.write_to_dataset is True
+
+
+def test_viz_enable_defaults_write_to_dataset_false():
+    cfg = ValueInferencePipelineConfig(
+        dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo"),
+        inference=ValueInferenceCheckpointConfig(checkpoint_path="/tmp/unused"),
+        viz=ValueInferenceVizConfig(enable=True),
+    )
+
+    cfg.validate()
+    assert cfg.inference.write_to_dataset is False
+
+
+def test_viz_enable_with_explicit_write_to_dataset_true():
+    cfg = ValueInferencePipelineConfig(
+        dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo"),
+        inference=ValueInferenceCheckpointConfig(
+            checkpoint_path="/tmp/unused",
+            write_to_dataset=True,
+        ),
+        viz=ValueInferenceVizConfig(enable=True),
+    )
+
+    cfg.validate()
+    assert cfg.inference.write_to_dataset is True
+
+
+def test_resolve_inference_episodes_from_viz_episodes():
+    cfg = ValueInferencePipelineConfig(
+        dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo"),
+        inference=ValueInferenceCheckpointConfig(checkpoint_path="/tmp/unused"),
+        viz=ValueInferenceVizConfig(enable=True, episodes="0,5"),
+    )
+    cfg.validate()
+
+    resolved = value_infer._resolve_inference_episodes(cfg, total_episodes=20)
+    assert resolved == [0, 5]
+
+
+def test_resolve_inference_episodes_respects_dataset_episodes():
+    cfg = ValueInferencePipelineConfig(
+        dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo", episodes=[1, 2]),
+        inference=ValueInferenceCheckpointConfig(checkpoint_path="/tmp/unused"),
+        viz=ValueInferenceVizConfig(enable=True, episodes="0,5"),
+    )
+    cfg.validate()
+
+    resolved = value_infer._resolve_inference_episodes(cfg, total_episodes=20)
+    assert resolved == [1, 2]
+
+
+class _FakeInferDataset(_FakeDataset):
+    def __init__(self):
+        super().__init__()
+        self.hf_dataset = _FakeHFDataset(
+            {
+                "index": [1000, 1001],
+                "episode_index": [64, 64],
+                "frame_index": [0, 1],
+                "task_index": [0, 0],
+                "complementary_info.value": [-0.8, -0.7],
+                "complementary_info.advantage": [0.1, 0.2],
+                "complementary_info.acp_indicator": [0, 1],
+            }
+        )
+
+
+class _FakePistar06Config:
+    task_index_feature = "task_index"
+    bin_min = -1.0
+    bin_max = 0.0
+
+
+class _FakeValuePolicy:
+    def eval(self):
+        return None
+
+    def predict_value(self, batch):
+        size = batch["index"].shape[0] if isinstance(batch["index"], torch.Tensor) else len(batch["index"])
+        return torch.full((size,), -0.5, dtype=torch.float32)
+
+
+class _FakeDataLoader:
+    def __init__(self, dataset, **kwargs):
+        self._dataset = dataset
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        raw = self._dataset.hf_dataset.with_format(None)
+        yield {
+            "index": torch.tensor(raw["index"], dtype=torch.long),
+            "episode_index": torch.tensor(raw["episode_index"], dtype=torch.long),
+            "frame_index": torch.tensor(raw["frame_index"], dtype=torch.long),
+            "task_index": torch.tensor(raw["task_index"], dtype=torch.long),
+        }
+
+
+class _FakeAcceleratorWithPrepare(_FakeAccelerator):
+    def prepare(self, obj):
+        return obj
+
+    def gather_for_metrics(self, tensor):
+        return tensor
+
+    def unwrap_model(self, model):
+        return model
+
+    def autocast(self):
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+
+def _run_viz_readonly_pipeline(monkeypatch, tmp_path: Path, *, write_to_dataset: bool | None):
+    accelerator = _FakeAcceleratorWithPrepare()
+    dataset = _FakeInferDataset()
+    write_calls: list[bool] = []
+    export_calls: list[bool] = []
+
+    def _track_write(*args, **kwargs):
+        write_calls.append(True)
+
+    def _fake_export_overlay_videos(**kwargs):
+        export_calls.append(True)
+        return [kwargs["output_dir"] / "dummy.mp4"]
+
+    monkeypatch.setattr(value_infer, "_create_accelerator", lambda cfg, acc: accelerator)
+    monkeypatch.setattr(
+        value_infer,
+        "_init_runtime",
+        lambda cfg, accelerator: (tmp_path / "runtime" / "value", torch.device("cpu")),
+    )
+    monkeypatch.setattr(value_infer, "_apply_inference_episode_resolution", lambda cfg: None)
+    monkeypatch.setattr(value_infer, "_load_dataset_distributed", lambda cfg, accelerator: dataset)
+    monkeypatch.setattr(value_infer, "_resolve_pretrained_model_dir", lambda **kwargs: tmp_path / "ckpt")
+    monkeypatch.setattr(
+        value_infer,
+        "_load_value_policy_and_processors",
+        lambda **kwargs: (_FakeValuePolicy(), _FakePistar06Config(), lambda batch: batch),
+    )
+    monkeypatch.setattr(value_infer, "DataLoader", _FakeDataLoader)
+    monkeypatch.setattr(value_infer, "_write_columns_in_place", _track_write)
+    monkeypatch.setattr(value_infer, "_export_overlay_videos", _fake_export_overlay_videos)
+
+    inference_cfg = ValueInferenceCheckpointConfig(
+        checkpoint_path=str(tmp_path / "ckpt"),
+        write_to_dataset=write_to_dataset,
+    )
+    cfg = ValueInferencePipelineConfig(
+        dataset=ValueInferenceDatasetConfig(repo_id="dummy/repo"),
+        inference=inference_cfg,
+        acp=ValueInferenceACPConfig(enable=False),
+        viz=ValueInferenceVizConfig(enable=True, episodes="64"),
+        output_dir=tmp_path / "pipeline_out",
+        job_name="viz_readonly_test",
+    )
+
+    return value_infer.run_value_inference_pipeline(cfg), write_calls, export_calls
+
+
+def test_viz_readonly_skips_write_columns_in_place(monkeypatch, tmp_path: Path):
+    result, write_calls, export_calls = _run_viz_readonly_pipeline(
+        monkeypatch, tmp_path, write_to_dataset=None
+    )
+
+    assert write_calls == []
+    assert export_calls == [True]
+    assert result["dataset_write_skipped"] is True
+    assert result["viz_outputs"] == [str(tmp_path / "runtime" / "value" / "viz" / "dummy.mp4")]
+
+
+def test_explicit_write_to_dataset_true_calls_write(monkeypatch, tmp_path: Path):
+    result, write_calls, export_calls = _run_viz_readonly_pipeline(
+        monkeypatch, tmp_path, write_to_dataset=True
+    )
+
+    assert write_calls == [True]
+    assert export_calls == [True]
+    assert result["dataset_write_skipped"] is False
 
 
 def test_acp_disabled_skips_value_inference_and_uses_default_viz_dir(monkeypatch, tmp_path: Path):

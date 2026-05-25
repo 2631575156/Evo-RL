@@ -39,6 +39,7 @@ class ValueInferenceCheckpointConfig:
     checkpoint_path: str = ""
     checkpoint_ref: str = "last"
     reuse_existing_value_field: bool = False
+    write_to_dataset: bool | None = None
 
     def validate(self) -> None:
         if self.reuse_existing_value_field:
@@ -104,6 +105,8 @@ class ValueInferenceVizConfig:
     vcodec: str = "libsvtav1"
     frame_storage_mode: str = "memory"
     smooth_window: int = 1
+    advantages: bool = False
+    indicator: bool = False
 
     def validate(self) -> None:
         if not self.episodes:
@@ -138,6 +141,9 @@ class ValueInferencePipelineConfig:
         self.runtime.validate()
         self.acp.validate()
         self.viz.validate()
+
+        if self.inference.write_to_dataset is None:
+            self.inference.write_to_dataset = not self.viz.enable
 
         if not self.job_name:
             repo_tag = self.dataset.repo_id.replace("/", "_")
