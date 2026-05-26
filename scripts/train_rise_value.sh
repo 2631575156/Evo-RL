@@ -14,12 +14,12 @@ accelerate launch \
 --targets.td_start_step=10000 \
 --targets.progress_loss_weight=1.0 \
 --targets.td_loss_weight=1.0 \
---batch_size=8 --steps=50000 \
+--batch_size=16 --steps=50000 \
 --save_freq=2000 \
 --save_checkpoint=true  \
 --wandb.enable=true  \
 --wandb.disable_artifact=true  \
---job_name=value_socks6000_rise_train_freeze \
+--job_name=value_socks6000_rise_train_freeze_b16 \
 --dataset.repo_id=noetix/socks6000  \
 --dataset.root=/mnt/data3/dataset/lerobot_socks_sft3000_auto1300_vr800/  \
---output_dir=outputs/value_train/value_socks6000_rise_train_freeze 
+--output_dir=outputs/value_train/value_socks6000_rise_train_freeze_b16 
