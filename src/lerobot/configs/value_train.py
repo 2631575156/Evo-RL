@@ -6,7 +6,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import draccus
 from huggingface_hub import hf_hub_download
@@ -30,7 +30,7 @@ RISE_PROGRESS_MODES = frozenset({"rise_progress", "rise_progress_td"})
 
 @dataclass
 class ValueTargetsConfig:
-    mode: Literal["pistar06", "rise_progress", "rise_td", "rise_progress_td"] = "pistar06"
+    mode: str = "pistar06"
     success_field: str = "episode_success"
     default_success: str = "failure"
     length_scale_quantile: float = 0.8

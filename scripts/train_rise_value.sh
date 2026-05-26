@@ -1,0 +1,25 @@
+accelerate launch \
+--mixed_precision=bf16 \
+-m lerobot.scripts.lerobot_value_train  \
+--value.type=pistar06 \
+--value.backbone_source=pi05 \
+--value.freeze_language_model=true \
+--value.freeze_vision_encoder=true \
+--value.bin_min=-1.0 --value.bin_max=1.0 \
+--value.optimizer_lr=1e-4 \
+--value.scheduler_warmup_steps=2000 \
+--value.scheduler_decay_steps=50000 \
+--value.scheduler_decay_lr=2e-6 \
+--targets.mode=rise_progress_td \
+--targets.td_start_step=10000 \
+--targets.progress_loss_weight=1.0 \
+--targets.td_loss_weight=1.0 \
+--batch_size=8 --steps=50000 \
+--save_freq=2000 \
+--save_checkpoint=true  \
+--wandb.enable=true  \
+--wandb.disable_artifact=true  \
+--job_name=value_socks6000_rise_train_freeze \
+--dataset.repo_id=noetix/socks6000  \
+--dataset.root=/mnt/data3/dataset/lerobot_socks_sft3000_auto1300_vr800/  \
+--output_dir=outputs/value_train/value_socks6000_rise_train_freeze 

@@ -14,4 +14,4 @@ accelerate launch \
 --job_name=value_socks6000_freeze \
 --dataset.repo_id=noetix/socks6000  \
 --dataset.root=/mnt/data2/datasets/lerobot_socks_sft3000_auto1300_vr800/  \
---output_dir=outputs/value_train/value_socks6000_freeze \
+--output_dir=outputs/value_train/value_socks6000_freeze 
