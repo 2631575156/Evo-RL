@@ -19,6 +19,9 @@ from lerobot.optim.schedulers import LRSchedulerConfig
 from lerobot.utils.hub import HubMixin
 from lerobot.utils.recording_annotations import normalize_episode_success_label
 from lerobot.values.pistar06.configuration_pistar06 import Pistar06Config
+from lerobot.values.rise.configuration_rise import RiseValueConfig
+
+SUPPORTED_VALUE_TYPES = ("pistar06", "rise")
 
 VALUE_TRAIN_CONFIG_NAME = "value_train_config.json"
 
@@ -109,16 +112,33 @@ class ValueTrainPipelineConfig(HubMixin):
 
         if self.value is None:
             raise ValueError("Value is not configured. Please specify a value config with `--value.type`.")
-        if self.value.type != "pistar06":
+        if self.value.type not in SUPPORTED_VALUE_TYPES:
             raise ValueError(
                 f"Unsupported value type '{self.value.type}'. "
-                "Current lerobot-value-train supports only '--value.type=pistar06'."
+                f"Supported types: {', '.join(SUPPORTED_VALUE_TYPES)}."
             )
 
-        self.targets.validate()
-
-        if hasattr(self.value, "target_key"):
-            self.value.target_key = self.targets.target_field
+        if self.value.type == "pistar06":
+            self.targets.validate()
+            if hasattr(self.value, "target_key"):
+                self.value.target_key = self.targets.target_field
+        elif self.value.type == "rise":
+            if not isinstance(self.value, RiseValueConfig):
+                raise TypeError("Expected RiseValueConfig when value.type='rise'.")
+            if self.value.norm_stats_path is None:
+                raise ValueError(
+                    "RISE value training requires '--value.norm_stats_path' pointing to computed norm stats."
+                )
+            if not Path(self.value.norm_stats_path).exists():
+                raise FileNotFoundError(
+                    f"RISE norm stats not found at {self.value.norm_stats_path}. "
+                    "Run compute_rise_norm_stats.py first."
+                )
+            self.targets.validate()
+            if self.rename_map:
+                merged = dict(self.value.dataset_rename_map)
+                merged.update(self.rename_map)
+                self.value.dataset_rename_map = merged
 
         if not self.job_name:
             self.job_name = f"{self.value.type}_value"
