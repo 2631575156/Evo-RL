@@ -497,6 +497,9 @@ def train(
         "update_s": AverageMeter("updt_s", ":.3f"),
         "dataloading_s": AverageMeter("data_s", ":.3f"),
     }
+    if cfg.enable_subtask_ce:
+        train_metrics["action_loss"] = AverageMeter("act_loss", ":.3f")
+        train_metrics["ce_loss"] = AverageMeter("ce_loss", ":.3f")
 
     # Use effective batch size for proper epoch calculation in distributed training
     effective_batch_size = cfg.batch_size * accelerator.num_processes
@@ -567,6 +570,13 @@ def train(
             subtask_loss_weight=cfg.subtask_loss_weight,
             subtask_loss_mask_key=cfg.subtask_loss_mask_key,
         )
+        if cfg.enable_subtask_ce:
+            policy_loss_val = output_dict.get("policy_loss")
+            subtask_ce_loss_val = output_dict.get("subtask_ce_loss")
+            if policy_loss_val is not None:
+                train_tracker.action_loss = float(policy_loss_val)
+            if subtask_ce_loss_val is not None:
+                train_tracker.ce_loss = float(subtask_ce_loss_val)
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
         # increment `step` here.
