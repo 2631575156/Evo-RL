@@ -2,8 +2,6 @@
 
 """Train RISE π0.5 value models with Evo-RL datasets and accelerate."""
 
-from __future__ import annotations
-
 import datetime as dt
 import logging
 import os
@@ -38,6 +36,8 @@ from lerobot.utils.train_utils import (
 )
 from lerobot.utils.utils import format_big_number, has_method, init_logging
 from lerobot.values.rise.configuration_rise import RiseValueConfig  # noqa: F401 - register subclass
+from lerobot.values.rise.modeling_rise import is_rise_value_checkpoint
+from lerobot.values.rise.processor_rise import resolve_rise_norm_stats
 
 
 def update_policy(
@@ -178,9 +178,29 @@ def value_rise_train(
 
     processor_kwargs: dict[str, Any] = {}
     postprocessor_kwargs: dict[str, Any] = {}
-    if cfg.value.pretrained_path is not None:
+    if (cfg.value.pretrained_path and not cfg.resume) or not cfg.value.pretrained_path:
+        processor_kwargs["dataset_stats"] = dataset.meta.stats
+
+    resolved_norm_stats = resolve_rise_norm_stats(cfg.value, dataset.meta.stats)
+    if resolved_norm_stats is None:
+        raise ValueError(
+            "RISE value training requires normalization stats. Provide '--value.norm_stats_path' "
+            "or use a dataset whose meta/stats.json includes q01/q99 for observation.state and action."
+        )
+
+    processor_pretrained_path = None
+    if cfg.value.pretrained_path is not None and is_rise_value_checkpoint(cfg.value.pretrained_path):
+        processor_pretrained_path = cfg.value.pretrained_path
+    elif cfg.value.pretrained_path is not None and is_main_process:
+        logging.info(
+            "Using '%s' for RISE weight initialization only; building RISE processors from dataset stats.",
+            cfg.value.pretrained_path,
+        )
+
+    if processor_pretrained_path is not None:
         processor_kwargs["preprocessor_overrides"] = {
             "device_processor": {"device": device.type},
+            "rise_quantile_normalize": {"norm_stats": resolved_norm_stats},
         }
         postprocessor_kwargs["postprocessor_overrides"] = {
             "device_processor": {"device": "cpu"},
@@ -188,7 +208,7 @@ def value_rise_train(
 
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=cfg.value,
-        pretrained_path=cfg.value.pretrained_path,
+        pretrained_path=processor_pretrained_path,
         **processor_kwargs,
         **postprocessor_kwargs,
     )

@@ -63,11 +63,194 @@ def _load_rise_norm_stats(path: str | None) -> dict[str, Any] | None:
     return rise_normalize.load(path)
 
 
+def _stats_value_to_numpy(value: Any) -> np.ndarray:
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def _pad_or_truncate_stats_array(array: np.ndarray | None, dim: int) -> np.ndarray | None:
+    if array is None:
+        return None
+    array = np.asarray(array, dtype=np.float32)
+    if array.shape[-1] >= dim:
+        return array[..., :dim]
+    pad_width = [(0, 0)] * (array.ndim - 1) + [(0, dim - array.shape[-1])]
+    return np.pad(array, pad_width, mode="constant")
+
+
+def _lerobot_feature_stats_to_norm_stats(feature_stats: dict[str, Any], dim: int, feature_key: str):
+    ensure_openpi_value_path()
+    from openpi_value.shared.normalize import NormStats
+
+    q01 = feature_stats.get("q01")
+    q99 = feature_stats.get("q99")
+    if q01 is None or q99 is None:
+        raise ValueError(
+            f"Dataset stats for '{feature_key}' are missing q01/q99 quantiles required by RISE. "
+            "Run augment_dataset_quantile_stats.py on the dataset or provide --value.norm_stats_path."
+        )
+
+    mean = _pad_or_truncate_stats_array(_stats_value_to_numpy(feature_stats.get("mean")), dim)
+    std = _pad_or_truncate_stats_array(_stats_value_to_numpy(feature_stats.get("std")), dim)
+    q01_arr = _pad_or_truncate_stats_array(_stats_value_to_numpy(q01), dim)
+    q99_arr = _pad_or_truncate_stats_array(_stats_value_to_numpy(q99), dim)
+    if mean is None or std is None or q01_arr is None or q99_arr is None:
+        raise ValueError(f"Dataset stats for '{feature_key}' are incomplete.")
+    return NormStats(mean=mean, std=std, q01=q01_arr, q99=q99_arr)
+
+
+def _dataset_stats_to_rise_norm_stats(
+    dataset_stats: dict[str, dict[str, Any]],
+    *,
+    state_feature: str,
+    action_key: str,
+    action_dim: int,
+) -> dict[str, Any]:
+    if state_feature not in dataset_stats:
+        raise ValueError(
+            f"Dataset stats are missing '{state_feature}'. "
+            "Ensure the dataset meta/stats.json includes observation.state statistics."
+        )
+    if action_key not in dataset_stats:
+        raise ValueError(
+            f"Dataset stats are missing '{action_key}'. "
+            "Ensure the dataset meta/stats.json includes action statistics."
+        )
+
+    return {
+        "state": _lerobot_feature_stats_to_norm_stats(dataset_stats[state_feature], action_dim, state_feature),
+        "actions": _lerobot_feature_stats_to_norm_stats(dataset_stats[action_key], action_dim, action_key),
+    }
+
+
+def resolve_rise_norm_stats(
+    config: RiseValueConfig,
+    dataset_stats: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Resolve RISE normalization stats, preferring ``config.norm_stats_path`` over dataset stats."""
+    if config.norm_stats_path is not None:
+        return _load_rise_norm_stats(config.norm_stats_path)
+    if dataset_stats is not None:
+        return _dataset_stats_to_rise_norm_stats(
+            dataset_stats,
+            state_feature=config.state_feature,
+            action_key=config.action_key,
+            action_dim=config.action_dim,
+        )
+    return None
+
+
 def _pad_last_dim(vector: Tensor, new_dim: int) -> Tensor:
     if vector.shape[-1] >= new_dim:
         return vector[..., :new_dim]
     pad = new_dim - vector.shape[-1]
     return torch.nn.functional.pad(vector, (0, pad))
+
+
+def _pad_state_np(vector: np.ndarray, max_state_dim: int) -> np.ndarray:
+    vector = np.asarray(vector, dtype=np.float32)
+    if vector.shape[-1] >= max_state_dim:
+        return vector[..., :max_state_dim]
+    pad_width = [(0, 0)] * (vector.ndim - 1) + [(0, max_state_dim - vector.shape[-1])]
+    return np.pad(vector, pad_width, mode="constant")
+
+
+def _normalize_rise_state_np(state: np.ndarray, stats: Any) -> np.ndarray:
+    q01 = np.asarray(stats.q01)[..., : state.shape[-1]]
+    q99 = np.asarray(stats.q99)[..., : state.shape[-1]]
+    return (state - q01) / (q99 - q01 + 1e-6) * 2.0 - 1.0
+
+
+def normalize_rise_state_np(
+    state: np.ndarray,
+    norm_stats: dict[str, Any],
+    *,
+    max_state_dim: int,
+) -> np.ndarray:
+    """Quantile-normalize and pad state the same way as ``RiseQuantileNormalizeProcessorStep``."""
+    state_np = _pad_state_np(np.asarray(state, dtype=np.float32), max_state_dim)
+    if "state" not in norm_stats:
+        return state_np
+    return _normalize_rise_state_np(state_np, norm_stats["state"])
+
+
+def select_state_for_rise_prompt(state: np.ndarray, *, time_index: int = 0) -> np.ndarray:
+    """Select the 1D state vector encoded into the Pi0.5 language prompt."""
+    arr = np.asarray(state, dtype=np.float32)
+    if arr.ndim == 1:
+        return arr
+    if arr.ndim == 2:
+        return arr[time_index]
+    raise ValueError(f"Unsupported state rank for RISE prompt: {arr.ndim}")
+
+
+def build_rise_pi05_full_prompt(task: str, state: np.ndarray, *, max_state_dim: int) -> str:
+    """Build the Pi0.5 text prompt used by RISE value training."""
+    state = select_state_for_rise_prompt(state)
+    state = _pad_state_np(state, max_state_dim)
+    discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+    state_str = " ".join(map(str, discretized_state.tolist()))
+    cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
+    return f"Task: {cleaned_text}, State: {state_str};\nAction: "
+
+
+@dataclass
+class RisePromptTokenInfo:
+    full_prompt: str
+    raw_token_len: int
+    final_token_len: int
+    was_truncated: bool
+    was_padded: bool
+    tokens: np.ndarray
+    mask: np.ndarray
+
+
+def inspect_rise_prompt_tokenization(
+    task: str,
+    state: np.ndarray,
+    *,
+    max_state_dim: int,
+    tokenizer_max_length: int,
+) -> RisePromptTokenInfo:
+    """Tokenize a RISE Pi0.5 prompt and report pre/post token lengths."""
+    ensure_openpi_value_path()
+    from openpi_value.models.tokenizer import PaligemmaTokenizer
+
+    state = select_state_for_rise_prompt(state)
+    state = _pad_state_np(state, max_state_dim)
+    full_prompt = build_rise_pi05_full_prompt(task, state, max_state_dim=max_state_dim)
+    tokenizer = PaligemmaTokenizer(max_len=tokenizer_max_length)
+    raw_token_len = len(tokenizer._tokenizer.encode(full_prompt, add_bos=True))
+    tokens, mask = tokenizer.tokenize(task, state=state)
+    final_token_len = int(np.sum(mask))
+    was_truncated = raw_token_len > tokenizer_max_length
+    was_padded = raw_token_len < tokenizer_max_length
+    return RisePromptTokenInfo(
+        full_prompt=full_prompt,
+        raw_token_len=raw_token_len,
+        final_token_len=final_token_len,
+        was_truncated=was_truncated,
+        was_padded=was_padded,
+        tokens=tokens,
+        mask=mask,
+    )
+
+
+def tokenize_rise_pi05_prompt(
+    task: str,
+    state: np.ndarray,
+    *,
+    max_state_dim: int,
+    tokenizer_max_length: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    info = inspect_rise_prompt_tokenization(
+        task,
+        state,
+        max_state_dim=max_state_dim,
+        tokenizer_max_length=tokenizer_max_length,
+    )
+    return info.tokens, info.mask
 
 
 @ProcessorStepRegistry.register(name="rise_quantile_normalize")
@@ -142,9 +325,6 @@ class RisePreparePromptProcessorStep(ProcessorStep):
     tokenizer_max_length: int
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
-        ensure_openpi_value_path()
-        from openpi_value.models.tokenizer import PaligemmaTokenizer
-
         transition = transition.copy()
         observation = dict(transition.get(TransitionKey.OBSERVATION) or {})
         complementary = dict(transition.get(TransitionKey.COMPLEMENTARY_DATA) or {})
@@ -164,11 +344,16 @@ class RisePreparePromptProcessorStep(ProcessorStep):
             state = state.unsqueeze(0)
         state = _pad_last_dim(state.detach().to(dtype=torch.float32, device="cpu"), self.max_state_dim)
 
-        tokenizer = PaligemmaTokenizer(max_len=self.tokenizer_max_length)
         token_batches = []
         mask_batches = []
         for i, task in enumerate(tasks):
-            tokens, mask = tokenizer.tokenize(task, state=state[i].numpy())
+            state_i = select_state_for_rise_prompt(state[i].numpy())
+            tokens, mask = tokenize_rise_pi05_prompt(
+                task,
+                state_i,
+                max_state_dim=self.max_state_dim,
+                tokenizer_max_length=self.tokenizer_max_length,
+            )
             token_batches.append(tokens)
             mask_batches.append(mask)
 
@@ -260,7 +445,7 @@ class RiseFinalizeObservationProcessorStep(ProcessorStep):
 
 def make_rise_pre_post_processors(
     config: RiseValueConfig,
-    dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,  # noqa: ARG001
+    dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
     rename_map: dict[str, str] | None = None,
 ) -> tuple[PolicyProcessorPipeline[dict[str, Any], dict[str, Any]], PolicyProcessorPipeline[PolicyAction, PolicyAction]]:
     del rename_map  # Kept for API compatibility; use config.dataset_rename_map.
@@ -268,7 +453,7 @@ def make_rise_pre_post_processors(
     if not camera_features:
         camera_features = [k for k in (config.input_features or {}) if k.startswith("observation.images.")]
 
-    norm_stats = _load_rise_norm_stats(config.norm_stats_path)
+    norm_stats = resolve_rise_norm_stats(config, dataset_stats)
 
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map=dict(config.dataset_rename_map)),

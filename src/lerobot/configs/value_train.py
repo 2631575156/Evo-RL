@@ -125,14 +125,11 @@ class ValueTrainPipelineConfig(HubMixin):
         elif self.value.type == "rise":
             if not isinstance(self.value, RiseValueConfig):
                 raise TypeError("Expected RiseValueConfig when value.type='rise'.")
-            if self.value.norm_stats_path is None:
-                raise ValueError(
-                    "RISE value training requires '--value.norm_stats_path' pointing to computed norm stats."
-                )
-            if not Path(self.value.norm_stats_path).exists():
+            if self.value.norm_stats_path is not None and not Path(self.value.norm_stats_path).exists():
                 raise FileNotFoundError(
                     f"RISE norm stats not found at {self.value.norm_stats_path}. "
-                    "Run compute_rise_norm_stats.py first."
+                    "Run compute_rise_norm_stats.py first or omit --value.norm_stats_path "
+                    "to use dataset meta/stats.json."
                 )
             self.targets.validate()
             if self.rename_map:

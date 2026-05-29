@@ -22,6 +22,9 @@ from lerobot.values.rise.modeling_rise import (
     RISE_PROGRESS_LOSS_MASK_KEY,
     RISE_TD_LOSS_MASK_KEY,
     RiseValuePolicy,
+    _normalize_hf_repo_id,
+    _resolve_rise_checkpoint_files,
+    is_rise_value_checkpoint,
 )
 from lerobot.values.rise.processor_rise import (
     RISE_IMAGE_PREFIX,
@@ -31,7 +34,12 @@ from lerobot.values.rise.processor_rise import (
     RiseFinalizeObservationProcessorStep,
     RisePrepareImagesProcessorStep,
     RiseQuantileNormalizeProcessorStep,
+    _dataset_stats_to_rise_norm_stats,
+    build_rise_pi05_full_prompt,
+    inspect_rise_prompt_tokenization,
+    resolve_rise_norm_stats,
     rise_batch_to_transition,
+    select_state_for_rise_prompt,
 )
 from lerobot.processor.core import TransitionKey
 from lerobot.values.rise.vendor_setup import ensure_openpi_value_path
@@ -41,6 +49,205 @@ class _FakeNormStats:
     def __init__(self, dim: int):
         self.q01 = np.zeros(dim, dtype=np.float32)
         self.q99 = np.ones(dim, dtype=np.float32)
+
+
+def _make_lerobot_dataset_stats(dim: int) -> dict[str, dict[str, torch.Tensor]]:
+    return {
+        OBS_STATE: {
+            "mean": torch.zeros(dim),
+            "std": torch.ones(dim),
+            "q01": torch.zeros(dim),
+            "q99": torch.ones(dim),
+        },
+        ACTION: {
+            "mean": torch.zeros(dim),
+            "std": torch.ones(dim),
+            "q01": torch.zeros(dim),
+            "q99": torch.ones(dim),
+        },
+    }
+
+
+def test_dataset_stats_to_rise_norm_stats_pads_and_maps_keys():
+    dataset_stats = _make_lerobot_dataset_stats(2)
+    rise_stats = _dataset_stats_to_rise_norm_stats(
+        dataset_stats,
+        state_feature=OBS_STATE,
+        action_key=ACTION,
+        action_dim=4,
+    )
+    assert set(rise_stats) == {"state", "actions"}
+    assert rise_stats["state"].q01.shape == (4,)
+    assert rise_stats["actions"].q99.shape == (4,)
+    np.testing.assert_allclose(rise_stats["state"].q01[:2], 0.0)
+    np.testing.assert_allclose(rise_stats["state"].q01[2:], 0.0)
+
+
+def test_dataset_stats_to_rise_norm_stats_missing_quantiles_raises():
+    dataset_stats = {
+        OBS_STATE: {"mean": torch.zeros(2), "std": torch.ones(2)},
+        ACTION: {"mean": torch.zeros(2), "std": torch.ones(2), "q01": torch.zeros(2), "q99": torch.ones(2)},
+    }
+    with pytest.raises(ValueError, match="missing q01/q99"):
+        _dataset_stats_to_rise_norm_stats(
+            dataset_stats,
+            state_feature=OBS_STATE,
+            action_key=ACTION,
+            action_dim=4,
+        )
+
+
+def test_resolve_rise_norm_stats_prefers_norm_stats_path(tmp_path: Path):
+    ensure_openpi_value_path()
+    from openpi_value.shared import normalize as rise_normalize
+    from openpi_value.shared.normalize import NormStats
+
+    path_stats = {
+        "state": NormStats(
+            mean=np.zeros(4, dtype=np.float32),
+            std=np.ones(4, dtype=np.float32),
+            q01=np.full(4, 0.5, dtype=np.float32),
+            q99=np.ones(4, dtype=np.float32),
+        ),
+        "actions": NormStats(
+            mean=np.zeros(4, dtype=np.float32),
+            std=np.ones(4, dtype=np.float32),
+            q01=np.zeros(4, dtype=np.float32),
+            q99=np.ones(4, dtype=np.float32),
+        ),
+    }
+    rise_normalize.save(tmp_path, path_stats)
+
+    cfg = RiseValueConfig(norm_stats_path=str(tmp_path), action_dim=4)
+    dataset_stats = _make_lerobot_dataset_stats(2)
+    resolved = resolve_rise_norm_stats(cfg, dataset_stats)
+    assert resolved is not None
+    assert "state" in resolved
+    np.testing.assert_allclose(resolved["state"].q01, 0.5)
+
+
+def test_resolve_rise_norm_stats_falls_back_to_dataset_stats():
+    cfg = RiseValueConfig(action_dim=4)
+    dataset_stats = _make_lerobot_dataset_stats(2)
+    resolved = resolve_rise_norm_stats(cfg, dataset_stats)
+    assert resolved is not None
+    assert resolved["actions"].q99.shape == (4,)
+
+
+def test_resolve_rise_norm_stats_returns_none_without_sources():
+    cfg = RiseValueConfig(action_dim=4)
+    assert resolve_rise_norm_stats(cfg, None) is None
+
+
+def test_build_rise_pi05_full_prompt_pads_state_to_max_dim():
+    state = np.linspace(-1.0, 1.0, 14, dtype=np.float32)
+    prompt = build_rise_pi05_full_prompt("pick_up_sock", state, max_state_dim=32)
+    assert prompt.startswith("Task: pick up sock, State:")
+    assert prompt.endswith(";\nAction: ")
+    state_part = prompt.split("State: ", 1)[1].rsplit(";\nAction:", 1)[0]
+    assert len(state_part.split()) == 32
+
+
+def test_select_state_for_rise_prompt_uses_first_timestep():
+    state = np.stack([np.ones(4, dtype=np.float32), np.zeros(4, dtype=np.float32)])
+    selected = select_state_for_rise_prompt(state, time_index=0)
+    np.testing.assert_allclose(selected, np.ones(4, dtype=np.float32))
+
+
+def test_inspect_rise_prompt_tokenization_reports_truncation():
+    class _FakeSpTokenizer:
+        def encode(self, _prompt, add_bos=True):
+            del add_bos
+            return list(range(205))
+
+    class _FakePaligemmaTokenizer:
+        def __init__(self, max_len: int):
+            self._max_len = max_len
+            self._tokenizer = _FakeSpTokenizer()
+
+        def tokenize(self, prompt, state=None, action_advantage=None):
+            del prompt, action_advantage
+            full_prompt = build_rise_pi05_full_prompt("task", state, max_state_dim=32)
+            tokens = self._tokenizer.encode(full_prompt, add_bos=True)
+            raw_len = len(tokens)
+            if raw_len < self._max_len:
+                padding = [False] * (self._max_len - raw_len)
+                mask = [True] * raw_len + padding
+                tokens = tokens + padding
+            else:
+                tokens = tokens[: self._max_len]
+                mask = [True] * self._max_len
+            return np.asarray(tokens), np.asarray(mask)
+
+    state = np.zeros(32, dtype=np.float32)
+    ensure_openpi_value_path()
+    with patch("openpi_value.models.tokenizer.PaligemmaTokenizer", _FakePaligemmaTokenizer):
+        info = inspect_rise_prompt_tokenization(
+            "task",
+            state,
+            max_state_dim=32,
+            tokenizer_max_length=200,
+        )
+
+    assert info.raw_token_len == 205
+    assert info.final_token_len == 200
+    assert info.was_truncated is True
+    assert info.was_padded is False
+    assert "Task: task, State:" in info.full_prompt
+
+
+def test_normalize_hf_repo_id():
+    assert _normalize_hf_repo_id("pi05_base") == "lerobot/pi05_base"
+    assert _normalize_hf_repo_id("lerobot/pi05_base") == "lerobot/pi05_base"
+
+
+def test_is_rise_value_checkpoint(tmp_path: Path):
+    rise_dir = tmp_path / "rise_ckpt"
+    rise_dir.mkdir()
+    (rise_dir / "config.json").write_text(json.dumps({"type": "rise"}))
+    assert is_rise_value_checkpoint(rise_dir) is True
+
+    pi05_dir = tmp_path / "pi05_ckpt"
+    pi05_dir.mkdir()
+    (pi05_dir / "config.json").write_text(json.dumps({"type": "pi05"}))
+    assert is_rise_value_checkpoint(pi05_dir) is False
+
+
+def test_resolve_rise_checkpoint_local_dir(tmp_path: Path):
+    ckpt_dir = tmp_path / "local_ckpt"
+    ckpt_dir.mkdir()
+    model_path = ckpt_dir / "model.safetensors"
+    model_path.write_bytes(b"")
+    resolved_model, resolved_target = _resolve_rise_checkpoint_files(ckpt_dir)
+    assert resolved_model == model_path
+    assert resolved_target is None
+
+
+def test_from_pretrained_downloads_from_hub(tmp_path: Path):
+    from huggingface_hub.errors import HfHubHTTPError
+
+    model_path = tmp_path / "model.safetensors"
+    model_path.write_bytes(b"")
+
+    mock_pi0 = MagicMock(TD_learning=False, target_model=None)
+
+    def _hf_download(repo_id, filename, **kwargs):
+        if filename == "model.safetensors":
+            return str(model_path)
+        raise HfHubHTTPError("missing")
+
+    with patch("lerobot.values.rise.modeling_rise.ensure_openpi_value_path"):
+        import sys
+        import types
+
+        pi0_module = types.ModuleType("openpi_value.models_pytorch.pi0_pytorch")
+        pi0_module.PI0Pytorch = MagicMock(return_value=mock_pi0)
+        with patch.dict(sys.modules, {"openpi_value.models_pytorch.pi0_pytorch": pi0_module}):
+            with patch("lerobot.values.rise.modeling_rise.hf_hub_download", side_effect=_hf_download):
+                with patch("lerobot.values.rise.modeling_rise.safetensors.torch.load_model") as load_model:
+                    cfg = RiseValueConfig(device="cpu", value_TD_learning=False)
+                    RiseValuePolicy.from_pretrained("lerobot/pi05_base", config=cfg)
+                    load_model.assert_called_once()
 
 
 def test_rise_config_delta_indices():
@@ -91,19 +298,6 @@ def rise_policy():
             yield policy
 
 
-        RISE_FRAME_INDEX_KEY: torch.tensor([3.0, 7.0]),
-        RISE_IS_FAILURE_KEY: torch.tensor([False, True]),
-        RISE_PROGRESS_LOSS_MASK_KEY: torch.tensor([1.0, 0.0]),
-        RISE_TD_LOSS_MASK_KEY: torch.tensor([1.0, 1.0]),
-    }
-    transition = rise_batch_to_transition(batch)
-    observation = transition[TransitionKey.OBSERVATION]
-    assert RISE_FRAME_INDEX_KEY in observation
-    assert RISE_IS_FAILURE_KEY in observation
-    assert RISE_PROGRESS_LOSS_MASK_KEY in observation
-    assert RISE_TD_LOSS_MASK_KEY in observation
-
-
 def test_rise_training_hook_trajectory_loss_masks(rise_policy):
     policy = rise_policy
 
@@ -121,7 +315,42 @@ def test_rise_training_hook_trajectory_loss_masks(rise_policy):
             return 1
 
     dataset = MagicMock()
-    dataset.hf_dataset.with_format.return_value = MagicMock(__len__=lambda _: 1)
+    dataset.__len__.return_value = 1
+    dataset.meta.episodes.with_format.return_value = _Episodes()
+
+    hook = policy.build_training_raw_batch_hook(dataset, ValueTargetsConfig())
+    batch = {
+        "frame_index": torch.tensor([4, 5, 6]),
+        "episode_index": torch.tensor([0, 0, 0]),
+        "trajectory_type": ["expert", "autonomous", "intervention"],
+    }
+    out = hook(batch, step=0)
+
+    assert out[RISE_PROGRESS_LOSS_MASK_KEY].tolist() == [1.0, 0.0, 0.0]
+    assert out[RISE_TD_LOSS_MASK_KEY].tolist() == [1.0, 1.0, 0.0]
+    assert out[RISE_IS_FAILURE_KEY].tolist() == [True, True, True]
+
+
+def test_rise_training_hook_accepts_trajectory_typed_wrapper(rise_policy):
+    """TrajectoryTypedDataset has base_dataset but no hf_dataset; hook must still build."""
+    policy = rise_policy
+
+    class _Episodes:
+        column_names = ["episode_index", "length", "episode_success"]
+
+        def __getitem__(self, key):
+            return {
+                "episode_index": [0],
+                "length": [10],
+                "episode_success": ["failure"],
+            }[key]
+
+        def __len__(self):
+            return 1
+
+    dataset = MagicMock(spec=["base_dataset", "meta", "__len__"])
+    dataset.base_dataset = MagicMock()
+    dataset.__len__.return_value = 3
     dataset.meta.episodes.with_format.return_value = _Episodes()
 
     hook = policy.build_training_raw_batch_hook(dataset, ValueTargetsConfig())
@@ -154,7 +383,7 @@ def test_rise_training_hook_requires_trajectory_type(rise_policy):
             return 1
 
     dataset = MagicMock()
-    dataset.hf_dataset.with_format.return_value = MagicMock(__len__=lambda _: 1)
+    dataset.__len__.return_value = 1
     dataset.meta.episodes.with_format.return_value = _Episodes()
     hook = policy.build_training_raw_batch_hook(dataset, ValueTargetsConfig())
 
@@ -179,7 +408,7 @@ def test_rise_training_hook_metadata(rise_policy):
             return 1
 
     dataset = MagicMock()
-    dataset.hf_dataset.with_format.return_value = MagicMock(__len__=lambda _: 1)
+    dataset.__len__.return_value = 1
     dataset.meta.episodes.with_format.return_value = _Episodes()
 
     hook = policy.build_training_raw_batch_hook(dataset, ValueTargetsConfig())

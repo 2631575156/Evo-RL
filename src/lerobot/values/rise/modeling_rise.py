@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
+import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -9,6 +12,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import safetensors.torch
 import torch
+from huggingface_hub import hf_hub_download
+from huggingface_hub.constants import CONFIG_NAME, SAFETENSORS_SINGLE_FILE
+from huggingface_hub.errors import HfHubHTTPError
 from torch import Tensor
 
 if TYPE_CHECKING:
@@ -34,6 +40,160 @@ RISE_EPISODE_LENGTH_KEY = "rise.episode_length"
 RISE_IS_FAILURE_KEY = "rise.is_failure_data"
 RISE_PROGRESS_LOSS_MASK_KEY = "rise.progress_loss_mask"
 RISE_TD_LOSS_MASK_KEY = "rise.td_loss_mask"
+TARGET_MODEL_FILE = "target_model.safetensors"
+
+KNOWN_HF_REPO_ALIASES = {
+    "pi05_base": "lerobot/pi05_base",
+    "pi05_libero": "lerobot/pi05_libero",
+}
+
+
+def _normalize_hf_repo_id(model_id: str) -> str:
+    if "/" not in model_id:
+        return KNOWN_HF_REPO_ALIASES.get(model_id, model_id)
+    return model_id
+
+
+def _hf_download_kwargs(
+    *,
+    force_download: bool = False,
+    resume_download: bool | None = None,
+    proxies: dict | None = None,
+    token: str | bool | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+    revision: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "force_download": force_download,
+        "resume_download": resume_download,
+        "proxies": proxies,
+        "token": token,
+        "cache_dir": cache_dir,
+        "local_files_only": local_files_only,
+        "revision": revision,
+    }
+
+
+def _read_checkpoint_type(
+    pretrained_path: str | Path,
+    *,
+    force_download: bool = False,
+    resume_download: bool | None = None,
+    proxies: dict | None = None,
+    token: str | bool | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+    revision: str | None = None,
+) -> str | None:
+    model_id = str(pretrained_path)
+    local_path = Path(model_id)
+    hub_kwargs = _hf_download_kwargs(
+        force_download=force_download,
+        resume_download=resume_download,
+        proxies=proxies,
+        token=token,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+        revision=revision,
+    )
+
+    config_path = local_path / CONFIG_NAME
+    if config_path.is_file():
+        with open(config_path) as f:
+            return json.load(f).get("type")
+
+    if local_path.is_dir():
+        return None
+
+    repo_id = _normalize_hf_repo_id(model_id)
+    try:
+        config_file = hf_hub_download(repo_id=repo_id, filename=CONFIG_NAME, **hub_kwargs)
+        with open(config_file) as f:
+            return json.load(f).get("type")
+    except (HfHubHTTPError, OSError, json.JSONDecodeError):
+        return None
+
+
+def is_rise_value_checkpoint(
+    pretrained_path: str | Path,
+    *,
+    force_download: bool = False,
+    resume_download: bool | None = None,
+    proxies: dict | None = None,
+    token: str | bool | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+    revision: str | None = None,
+) -> bool:
+    """Return True when the checkpoint stores a RISE value model (not e.g. pi05 policy weights)."""
+    checkpoint_type = _read_checkpoint_type(
+        pretrained_path,
+        force_download=force_download,
+        resume_download=resume_download,
+        proxies=proxies,
+        token=token,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+        revision=revision,
+    )
+    return checkpoint_type == "rise"
+
+
+def _resolve_rise_checkpoint_files(
+    pretrained_name_or_path: str | Path,
+    *,
+    force_download: bool = False,
+    resume_download: bool | None = None,
+    proxies: dict | None = None,
+    token: str | bool | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+    revision: str | None = None,
+) -> tuple[Path, Path | None]:
+    model_id = str(pretrained_name_or_path)
+    local_path = Path(model_id)
+    hub_kwargs = _hf_download_kwargs(
+        force_download=force_download,
+        resume_download=resume_download,
+        proxies=proxies,
+        token=token,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+        revision=revision,
+    )
+
+    safetensors_path = local_path / SAFETENSORS_SINGLE_FILE
+    pt_path = local_path / "model.pt"
+    target_path = local_path / TARGET_MODEL_FILE
+
+    if safetensors_path.is_file():
+        return safetensors_path, target_path if target_path.is_file() else None
+    if pt_path.is_file():
+        return pt_path, None
+    if local_path.is_dir() and any(local_path.glob("*.safetensors")):
+        model_file = safetensors_path if safetensors_path.is_file() else next(local_path.glob("*.safetensors"))
+        return model_file, target_path if target_path.is_file() else None
+
+    repo_id = _normalize_hf_repo_id(model_id)
+    logging.info("Downloading RISE checkpoint weights from Hugging Face Hub: %s", repo_id)
+    try:
+        model_file = Path(
+            hf_hub_download(repo_id=repo_id, filename=SAFETENSORS_SINGLE_FILE, **hub_kwargs)
+        )
+    except HfHubHTTPError as e:
+        raise FileNotFoundError(
+            f"{SAFETENSORS_SINGLE_FILE} not found on the Hugging Face Hub in {repo_id}"
+        ) from e
+
+    target_file: Path | None = None
+    try:
+        target_file = Path(hf_hub_download(repo_id=repo_id, filename=TARGET_MODEL_FILE, **hub_kwargs))
+    except HfHubHTTPError:
+        target_file = None
+
+    logging.info("Resolved RISE checkpoint model file: %s", model_file)
+    return model_file, target_file
 
 
 def _trajectory_types_from_batch(batch: dict[str, Any]) -> list[str]:
@@ -84,31 +244,55 @@ class RiseValuePolicy(PreTrainedPolicy):
         self._td_learning = bool(config.value_TD_learning and config.with_value_head)
 
     @classmethod
-    def from_pretrained(cls, pretrained_name_or_path: str | Path, *, config: RiseValueConfig | None = None, **kwargs):
+    def from_pretrained(
+        cls: builtins.type["RiseValuePolicy"],
+        pretrained_name_or_path: str | Path,
+        *,
+        config: RiseValueConfig | None = None,
+        force_download: bool = False,
+        resume_download: bool | None = None,
+        proxies: dict | None = None,
+        token: str | bool | None = None,
+        cache_dir: str | Path | None = None,
+        local_files_only: bool = False,
+        revision: str | None = None,
+        **kwargs,
+    ):
         model_id = str(pretrained_name_or_path)
-        cfg = config or cls.config_class.from_pretrained(model_id)
+        cfg = config or cls.config_class.from_pretrained(
+            pretrained_name_or_path,
+            force_download=force_download,
+            resume_download=resume_download,
+            proxies=proxies,
+            token=token,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            revision=revision,
+        )
         instance = cls(cfg, **kwargs)
 
-        safetensors_path = Path(model_id) / "model.safetensors"
-        pt_path = Path(model_id) / "model.pt"
-        if safetensors_path.is_file():
-            safetensors.torch.load_model(instance.pi0, safetensors_path, strict=False)
-        elif pt_path.is_file():
-            state = torch.load(pt_path, map_location="cpu", weights_only=False)
+        model_file, target_file = _resolve_rise_checkpoint_files(
+            pretrained_name_or_path,
+            force_download=force_download,
+            resume_download=resume_download,
+            proxies=proxies,
+            token=token,
+            cache_dir=cache_dir,
+            local_files_only=local_files_only,
+            revision=revision,
+        )
+
+        if model_file.suffix == ".pt" or model_file.name == "model.pt":
+            state = torch.load(model_file, map_location="cpu", weights_only=False)
             instance.pi0.load_state_dict(state, strict=False)
-        elif Path(model_id).is_dir() and any(Path(model_id).glob("*.safetensors")):
-            safetensors.torch.load_model(instance.pi0, model_id, strict=False)
         else:
-            raise FileNotFoundError(
-                f"No RISE-compatible checkpoint found at {model_id}. Expected model.safetensors or model.pt."
-            )
+            safetensors.torch.load_model(instance.pi0, model_file, strict=False)
 
         if instance._td_learning:
             instance.pi0.init_target_model()
 
-        target_path = Path(model_id) / "target_model.safetensors"
-        if target_path.is_file() and instance.pi0.target_model is not None:
-            safetensors.torch.load_model(instance.pi0.target_model, target_path, strict=False)
+        if target_file is not None and instance.pi0.target_model is not None:
+            safetensors.torch.load_model(instance.pi0.target_model, target_file, strict=False)
 
         return instance
 
@@ -205,8 +389,7 @@ class RiseValuePolicy(PreTrainedPolicy):
         return self.pi0.sample_values(device=device, observation=observation).squeeze(-1)
 
     def build_training_raw_batch_hook(self, dataset, targets_cfg: "ValueTargetsConfig"):
-        raw_frames = dataset.hf_dataset.with_format(None)
-        if len(raw_frames) == 0:
+        if len(dataset) == 0:
             raise ValueError("Dataset has no frames.")
 
         episodes_ds = dataset.meta.episodes.with_format(None)
