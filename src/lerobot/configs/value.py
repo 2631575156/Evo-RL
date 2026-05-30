@@ -104,6 +104,7 @@ class ValueInferenceVizConfig:
     vcodec: str = "libsvtav1"
     frame_storage_mode: str = "memory"
     smooth_window: int = 1
+    num: int | None = None
 
     def validate(self) -> None:
         if not self.episodes:
@@ -114,6 +115,8 @@ class ValueInferenceVizConfig:
             raise ValueError("'viz.frame_storage_mode' must be one of {'memory', 'disk'}.")
         if self.smooth_window < 1:
             raise ValueError("'viz.smooth_window' must be >= 1. Use 1 to disable smoothing.")
+        if self.num is not None and self.num <= 0:
+            raise ValueError("'viz.num' must be > 0 when set.")
 
 
 @dataclass

@@ -36,6 +36,7 @@ from lerobot.values.rise.processor_rise import (
     RiseQuantileNormalizeProcessorStep,
     _dataset_stats_to_rise_norm_stats,
     build_rise_pi05_full_prompt,
+    make_rise_pre_post_processors,
     inspect_rise_prompt_tokenization,
     resolve_rise_norm_stats,
     rise_batch_to_transition,
@@ -221,6 +222,80 @@ def test_resolve_rise_checkpoint_local_dir(tmp_path: Path):
     resolved_model, resolved_target = _resolve_rise_checkpoint_files(ckpt_dir)
     assert resolved_model == model_path
     assert resolved_target is None
+
+
+def test_make_rise_pre_post_processors_builds_quantile_step():
+    dataset_stats = _make_lerobot_dataset_stats(4)
+    cfg = RiseValueConfig(device="cpu", value_TD_learning=False)
+
+    preprocessor, _ = make_rise_pre_post_processors(cfg, dataset_stats=dataset_stats)
+
+    norm_steps = [s for s in preprocessor.steps if isinstance(s, RiseQuantileNormalizeProcessorStep)]
+    assert len(norm_steps) == 1
+    step = norm_steps[0]
+    assert step.norm_stats is not None
+    assert step.state_feature == cfg.state_feature
+    assert step.action_key == cfg.action_key
+    assert step.max_state_dim == cfg.action_dim
+
+
+def test_rise_policy_from_pretrained_skips_target_when_td_disabled(tmp_path: Path):
+    ckpt_dir = tmp_path / "rise_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(
+        json.dumps({"type": "rise", "device": "cpu", "value_TD_learning": True})
+    )
+    (ckpt_dir / "model.safetensors").write_bytes(b"")
+    (ckpt_dir / "target_model.safetensors").write_bytes(b"")
+
+    class _Pi0WithoutTarget:
+        TD_learning = False
+
+        def load_state_dict(self, *args, **kwargs):
+            return None
+
+    mock_pi0 = _Pi0WithoutTarget()
+    init_target = MagicMock()
+
+    with patch("lerobot.values.rise.modeling_rise.ensure_openpi_value_path"):
+        import sys
+        import types
+
+        pi0_module = types.ModuleType("openpi_value.models_pytorch.pi0_pytorch")
+        pi0_module.PI0Pytorch = MagicMock(return_value=mock_pi0)
+        mock_pi0.init_target_model = init_target
+        with patch.dict(sys.modules, {"openpi_value.models_pytorch.pi0_pytorch": pi0_module}):
+            with patch("lerobot.values.rise.modeling_rise.safetensors.torch.load_model") as load_model:
+                cfg = RiseValueConfig(device="cpu", value_TD_learning=False)
+                policy = RiseValuePolicy.from_pretrained(ckpt_dir, config=cfg)
+
+    init_target.assert_not_called()
+    load_model.assert_called_once()  # main weights only, not target
+    assert getattr(policy.pi0, "target_model", None) is None
+    assert policy._td_learning is False
+
+
+def test_rise_policy_from_pretrained_loads_config_with_type_field(tmp_path: Path):
+    from unittest.mock import MagicMock, patch
+
+    ckpt_dir = tmp_path / "rise_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text(json.dumps({"type": "rise", "device": "cpu"}))
+    (ckpt_dir / "model.safetensors").write_bytes(b"")
+
+    mock_pi0 = MagicMock(TD_learning=False, target_model=None)
+
+    with patch("lerobot.values.rise.modeling_rise.ensure_openpi_value_path"):
+        import sys
+        import types
+
+        pi0_module = types.ModuleType("openpi_value.models_pytorch.pi0_pytorch")
+        pi0_module.PI0Pytorch = MagicMock(return_value=mock_pi0)
+        with patch.dict(sys.modules, {"openpi_value.models_pytorch.pi0_pytorch": pi0_module}):
+            with patch("lerobot.values.rise.modeling_rise.safetensors.torch.load_model"):
+                policy = RiseValuePolicy.from_pretrained(ckpt_dir)
+    assert isinstance(policy.config, RiseValueConfig)
+    assert policy.config.type == "rise"
 
 
 def test_from_pretrained_downloads_from_hub(tmp_path: Path):

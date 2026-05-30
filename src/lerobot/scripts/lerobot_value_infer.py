@@ -38,11 +38,7 @@ from lerobot.policies.factory import make_policy, make_pre_post_processors
 from lerobot.scripts.value_infer_viz import (
     _export_overlay_videos,
 )
-from lerobot.utils.constants import (
-    CHECKPOINTS_DIR,
-    LAST_CHECKPOINT_LINK,
-    PRETRAINED_MODEL_DIR,
-)
+from lerobot.utils.checkpoint_utils import resolve_pretrained_model_dir
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.random_utils import set_seed
 from lerobot.utils.recording_annotations import EPISODE_SUCCESS, resolve_episode_success_label
@@ -100,36 +96,6 @@ def _create_accelerator(cfg: ValueInferencePipelineConfig, accelerator: Accelera
     ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=False)
     force_cpu = cfg.runtime.device == "cpu"
     return Accelerator(step_scheduler_with_optimizer=False, kwargs_handlers=[ddp_kwargs], cpu=force_cpu)
-
-
-def _resolve_pretrained_model_dir(checkpoint_path: str, checkpoint_ref: str) -> Path:
-    path = Path(checkpoint_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Checkpoint path not found: {path}")
-
-    if (path / "model.safetensors").is_file() and (path / "config.json").is_file():
-        return path
-
-    if (path / PRETRAINED_MODEL_DIR / "model.safetensors").is_file() and (
-        path / PRETRAINED_MODEL_DIR / "config.json"
-    ).is_file():
-        return path / PRETRAINED_MODEL_DIR
-
-    checkpoints_root = path / CHECKPOINTS_DIR if (path / CHECKPOINTS_DIR).is_dir() else path
-    step_ref = LAST_CHECKPOINT_LINK if checkpoint_ref == "last" else checkpoint_ref
-    step_dir = checkpoints_root / step_ref
-
-    if (step_dir / PRETRAINED_MODEL_DIR / "model.safetensors").is_file() and (
-        step_dir / PRETRAINED_MODEL_DIR / "config.json"
-    ).is_file():
-        return step_dir / PRETRAINED_MODEL_DIR
-
-    if (step_dir / "model.safetensors").is_file() and (step_dir / "config.json").is_file():
-        return step_dir
-
-    raise FileNotFoundError(
-        f"Could not resolve pretrained model directory from checkpoint_path={path} checkpoint_ref={checkpoint_ref}."
-    )
 
 
 def _load_dataset_distributed(cfg: ValueInferencePipelineConfig, accelerator: Accelerator) -> LeRobotDataset:
@@ -451,6 +417,9 @@ def _export_visualization_outputs(
         vcodec=cfg.viz.vcodec,
         frame_storage_mode=cfg.viz.frame_storage_mode,
         smooth_window=cfg.viz.smooth_window,
+        viz_num=cfg.viz.num,
+        seed=cfg.seed,
+        episode_trajectory_types=getattr(dataset, "episode_trajectory_types", None),
     )
     logging.info("Exported %d overlay videos to %s", len(written_videos), viz_output_dir)
     return [str(path) for path in written_videos]
@@ -509,7 +478,7 @@ def run_value_inference_pipeline(
         accelerator.end_training()
         return result
 
-    pretrained_dir = _resolve_pretrained_model_dir(
+    pretrained_dir = resolve_pretrained_model_dir(
         checkpoint_path=cfg.inference.checkpoint_path,
         checkpoint_ref=cfg.inference.checkpoint_ref,
     )

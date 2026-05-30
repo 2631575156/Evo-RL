@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 
+import logging
 import tempfile
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from scipy.signal import savgol_filter
 from tqdm.auto import tqdm
 
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.trajectory_typed_dataset import TRAJECTORY_TYPE_FIELD
 from lerobot.datasets.video_utils import decode_video_frames, encode_video_frames
 
 
@@ -125,6 +127,73 @@ def _parse_episodes_arg(episodes_arg: str, total_episodes: int) -> list[int]:
     return episodes
 
 
+def _resolve_infer_episodes(
+    available_episodes: list[int],
+    viz_episodes: str,
+    viz_num: int | None,
+    seed: int | None,
+    *,
+    total_episodes: int,
+) -> list[int] | None:
+    """Resolve episode indices for value inference and visualization.
+
+    Returns ``None`` only when ``viz.episodes=all`` and ``viz_num`` is unset (full-dataset
+    inference). Otherwise returns an explicit episode list (parsed and/or randomly sampled).
+    """
+    if viz_episodes.strip().lower() == "all" and viz_num is None:
+        return None
+    return _resolve_viz_episodes(
+        available_episodes=available_episodes,
+        viz_episodes=viz_episodes,
+        viz_num=viz_num,
+        seed=seed,
+        total_episodes=total_episodes,
+    )
+
+
+def _resolve_viz_episodes(
+    available_episodes: list[int],
+    viz_episodes: str,
+    viz_num: int | None,
+    seed: int | None,
+    *,
+    total_episodes: int,
+    fixed_episodes: list[int] | None = None,
+) -> list[int]:
+    """Resolve which episode indices to export as overlay videos.
+
+    When ``fixed_episodes`` is provided, return it directly (no re-sampling).
+    Otherwise ``viz.episodes`` defines the candidate pool and ``viz_num`` optionally samples.
+    """
+    if fixed_episodes is not None:
+        return sorted(int(ep) for ep in fixed_episodes)
+    if viz_episodes.strip().lower() == "all":
+        pool = list(available_episodes)
+    else:
+        requested = _parse_episodes_arg(viz_episodes, total_episodes)
+        available_set = set(available_episodes)
+        pool = [ep for ep in requested if ep in available_set]
+
+    if not pool:
+        return []
+
+    if viz_num is None:
+        return pool
+
+    rng = np.random.default_rng(seed)
+    sample_size = min(viz_num, len(pool))
+    selected = rng.choice(pool, size=sample_size, replace=False)
+    resolved = sorted(int(ep) for ep in selected.tolist())
+    logging.info(
+        "Randomly selected %d/%d episodes for visualization (viz.num=%d): %s",
+        len(resolved),
+        len(pool),
+        viz_num,
+        resolved,
+    )
+    return resolved
+
+
 def _to_1d_float(values: list | np.ndarray) -> np.ndarray:
     arr = np.asarray(values, dtype=np.float32)
     if arr.ndim > 1:
@@ -187,6 +256,7 @@ def _draw_overlay(
     y_min: float,
     y_max: float,
     indicators: np.ndarray | None = None,
+    trajectory_type: str | None = None,
 ) -> Image.Image:
     # Keep signature/call-sites stable; advantage is not rendered in this overlay.
     _ = (advantage_t, highlight_current_point)
@@ -310,6 +380,20 @@ def _draw_overlay(
     fy = height - frame_h - 6
     draw.rectangle((fx - 3, fy - 1, fx + frame_w + 3, fy + frame_h + 1), fill=(0, 0, 0, 140))
     draw.text((fx, fy), frame_text, fill=(200, 200, 200, 220), font=small_font)
+
+    if trajectory_type:
+        traj_font = _load_font(max(12, height // 34))
+        traj_text = f"trajectory: {trajectory_type}"
+        traj_bbox = draw.textbbox((0, 0), traj_text, font=traj_font)
+        traj_w = traj_bbox[2] - traj_bbox[0]
+        traj_h = traj_bbox[3] - traj_bbox[1]
+        traj_x = margin_x
+        traj_y = 4
+        draw.rectangle(
+            (traj_x - 3, traj_y - 2, traj_x + traj_w + 3, traj_y + traj_h + 2),
+            fill=(0, 0, 0, 180),
+        )
+        draw.text((traj_x, traj_y), traj_text, fill=(240, 240, 240, 255), font=traj_font)
 
     legend_x = chart_x0 + 4
     legend_y = chart_y0 + 4
@@ -498,6 +582,7 @@ def _export_single_episode_from_frames(
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    trajectory_type: str | None = None,
 ) -> Path:
     ep_values = _smooth_1d(ep_values, smooth_window)
     ep_advantages = _smooth_1d(ep_advantages, smooth_window)
@@ -523,6 +608,7 @@ def _export_single_episode_from_frames(
                     y_min=y_min,
                     y_max=y_max,
                     indicators=ep_indicators,
+                    trajectory_type=trajectory_type,
                 )
                 composed.save(temp_path / f"frame-{i:06d}.png")
 
@@ -547,6 +633,7 @@ def _export_single_episode_from_frames(
             y_min=y_min,
             y_max=y_max,
             indicators=ep_indicators,
+            trajectory_type=trajectory_type,
         )
         composed_frames.append(composed)
 
@@ -568,6 +655,7 @@ def _export_single_episode(
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    trajectory_type: str | None = None,
 ) -> Path:
     decoded_frames = _decode_frames_at_timestamps(
         video_file=src_video_path,
@@ -588,6 +676,7 @@ def _export_single_episode(
         frame_storage_mode=frame_storage_mode,
         temp_dir_root=temp_dir_root,
         smooth_window=smooth_window,
+        trajectory_type=trajectory_type,
     )
 
 
@@ -603,6 +692,7 @@ def _export_single_episode_multiview_from_frames(
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    trajectory_type: str | None = None,
 ) -> Path:
     ep_values = _smooth_1d(ep_values, smooth_window)
     ep_advantages = _smooth_1d(ep_advantages, smooth_window)
@@ -648,6 +738,7 @@ def _export_single_episode_multiview_from_frames(
             y_min=y_min,
             y_max=y_max,
             indicators=ep_indicators,
+            trajectory_type=trajectory_type,
         )
 
     if frame_storage_mode == "disk":
@@ -691,6 +782,7 @@ def _export_single_episode_multiview(
     frame_storage_mode: str = "memory",
     temp_dir_root: Path | None = None,
     smooth_window: int = 1,
+    trajectory_type: str | None = None,
 ) -> Path:
     all_cam_frames: list[list[Image.Image]] = []
     for src_path, ts in zip(src_video_paths, episode_timestamps_per_cam, strict=True):
@@ -713,6 +805,7 @@ def _export_single_episode_multiview(
         frame_storage_mode=frame_storage_mode,
         temp_dir_root=temp_dir_root,
         smooth_window=smooth_window,
+        trajectory_type=trajectory_type,
     )
 
 
@@ -729,6 +822,10 @@ def _export_overlay_videos(
     vcodec: str,
     frame_storage_mode: str = "memory",
     smooth_window: int = 1,
+    viz_num: int | None = None,
+    seed: int | None = None,
+    episode_trajectory_types: dict[int, str] | None = None,
+    fixed_episodes: list[int] | None = None,
 ) -> list[Path]:
     selected_video_keys = _select_video_keys(
         camera_keys=list(dataset.meta.camera_keys),
@@ -766,13 +863,23 @@ def _export_overlay_videos(
     else:
         available_episodes = list(range(dataset.meta.total_episodes))
 
-    if viz_episodes.strip().lower() == "all":
-        episodes = available_episodes
-    else:
-        requested = _parse_episodes_arg(viz_episodes, dataset.meta.total_episodes)
-        episodes = [ep for ep in requested if ep in set(available_episodes)]
+    episodes = _resolve_viz_episodes(
+        available_episodes=available_episodes,
+        viz_episodes=viz_episodes,
+        viz_num=viz_num,
+        seed=seed,
+        total_episodes=dataset.meta.total_episodes,
+        fixed_episodes=fixed_episodes,
+    )
 
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _episode_trajectory_type(ep: int, ep_positions: np.ndarray) -> str | None:
+        if episode_trajectory_types is not None:
+            return episode_trajectory_types.get(ep)
+        if TRAJECTORY_TYPE_FIELD in column_names:
+            return str(raw_dataset[TRAJECTORY_TYPE_FIELD][int(ep_positions[0])])
+        return None
 
     fps = int(dataset.fps)
     tolerance_s = float(getattr(dataset, "tolerance_s", 1e-4))
@@ -835,11 +942,12 @@ def _export_overlay_videos(
                     ep_values,
                     advantages_all[ep_positions],
                     indicators_all[ep_positions],
+                    _episode_trajectory_type(ep, ep_positions),
                 )
             )
 
         desc_keys = ",".join(key.split(".")[-1] for key in selected_video_keys)
-        for payload, dst, vals, advs, inds in tqdm(
+        for payload, dst, vals, advs, inds, traj_type in tqdm(
             tasks,
             total=len(tasks),
             desc=f"Export overlay multiview [{desc_keys}]",
@@ -863,6 +971,7 @@ def _export_overlay_videos(
                         frame_storage_mode=frame_storage_mode,
                         temp_dir_root=output_dir,
                         smooth_window=smooth_window,
+                        trajectory_type=traj_type,
                     )
                 )
             else:
@@ -879,6 +988,7 @@ def _export_overlay_videos(
                         frame_storage_mode=frame_storage_mode,
                         temp_dir_root=output_dir,
                         smooth_window=smooth_window,
+                        trajectory_type=traj_type,
                     )
                 )
     else:
@@ -905,6 +1015,8 @@ def _export_overlay_videos(
             if dst_path.exists() and not overwrite:
                 continue
 
+            traj_type = _episode_trajectory_type(ep, ep_positions)
+
             if selected_video_key in video_keys:
                 src_path = Path(dataset.root) / dataset.meta.get_video_file_path(ep, selected_video_key)
                 tasks.append(
@@ -916,6 +1028,7 @@ def _export_overlay_videos(
                         advantages_all[ep_positions],
                         indicators_all[ep_positions],
                         ep_video_timestamps,
+                        traj_type,
                     )
                 )
             else:
@@ -928,10 +1041,11 @@ def _export_overlay_videos(
                         advantages_all[ep_positions],
                         indicators_all[ep_positions],
                         None,
+                        traj_type,
                     )
                 )
 
-        for src, frames, dst, vals, advs, inds, ts in tqdm(
+        for src, frames, dst, vals, advs, inds, ts, traj_type in tqdm(
             tasks,
             total=len(tasks),
             desc=f"Export overlay [{selected_video_key}]",
@@ -953,6 +1067,7 @@ def _export_overlay_videos(
                         frame_storage_mode,
                         output_dir,
                         smooth_window=smooth_window,
+                        trajectory_type=traj_type,
                     )
                 )
             else:
@@ -968,6 +1083,7 @@ def _export_overlay_videos(
                         frame_storage_mode=frame_storage_mode,
                         temp_dir_root=output_dir,
                         smooth_window=smooth_window,
+                        trajectory_type=traj_type,
                     )
                 )
 

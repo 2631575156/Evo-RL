@@ -75,6 +75,19 @@ class TrajectoryTypedDataset(torch.utils.data.Dataset):
         return self.trajectory_types_filter is not None
 
     @property
+    def hf_dataset(self):
+        """Delegate to the wrapped LeRobotDataset (read/write for viz / infer columns)."""
+        return self.base_dataset.hf_dataset
+
+    @hf_dataset.setter
+    def hf_dataset(self, value) -> None:
+        self.base_dataset.hf_dataset = value
+
+    @property
+    def fps(self) -> int:
+        return self.base_dataset.fps
+
+    @property
     def num_frames(self) -> int:
         return self.base_dataset.num_frames
 

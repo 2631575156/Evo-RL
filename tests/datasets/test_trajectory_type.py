@@ -141,10 +141,20 @@ def test_trajectory_typed_dataset_injects_field_and_filters(tmp_path: Path):
         "task": "fold socks",
     }
 
+    hf_table = MagicMock()
+    hf_table.column_names = ["index"]
+    base_dataset.hf_dataset = hf_table
+
     dataset = TrajectoryTypedDataset(base_dataset, trajectory_types_filter=["expert"])
     assert dataset.filtered_episode_indices == [0]
     item = dataset[0]
     assert item["trajectory_type"] == TRAJECTORY_EXPERT
+    assert dataset.hf_dataset is hf_table
+    assert dataset.fps == base_dataset.fps
+
+    updated = MagicMock()
+    dataset.hf_dataset = updated
+    assert base_dataset.hf_dataset is updated
 
 
 def test_episode_aware_sampler_accepts_frame_indices():

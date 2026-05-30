@@ -20,6 +20,7 @@ from torch import Tensor
 if TYPE_CHECKING:
     from lerobot.configs.value_train import ValueTargetsConfig
 
+from lerobot.configs.policies import PreTrainedConfig
 from lerobot.policies.pretrained import ActionSelectKwargs, PreTrainedPolicy
 from lerobot.utils.constants import ACTION
 from lerobot.datasets.trajectory_typed_dataset import TRAJECTORY_TYPE_FIELD
@@ -259,16 +260,23 @@ class RiseValuePolicy(PreTrainedPolicy):
         **kwargs,
     ):
         model_id = str(pretrained_name_or_path)
-        cfg = config or cls.config_class.from_pretrained(
-            pretrained_name_or_path,
-            force_download=force_download,
-            resume_download=resume_download,
-            proxies=proxies,
-            token=token,
-            cache_dir=cache_dir,
-            local_files_only=local_files_only,
-            revision=revision,
-        )
+        if config is None:
+            config = PreTrainedConfig.from_pretrained(
+                pretrained_name_or_path,
+                force_download=force_download,
+                resume_download=resume_download,
+                proxies=proxies,
+                token=token,
+                cache_dir=cache_dir,
+                local_files_only=local_files_only,
+                revision=revision,
+            )
+        if not isinstance(config, RiseValueConfig):
+            raise ValueError(
+                f"Checkpoint config must be type='rise', got {type(config).__name__}. "
+                f"Path: {pretrained_name_or_path}"
+            )
+        cfg = config
         instance = cls(cfg, **kwargs)
 
         model_file, target_file = _resolve_rise_checkpoint_files(
@@ -291,8 +299,9 @@ class RiseValuePolicy(PreTrainedPolicy):
         if instance._td_learning:
             instance.pi0.init_target_model()
 
-        if target_file is not None and instance.pi0.target_model is not None:
-            safetensors.torch.load_model(instance.pi0.target_model, target_file, strict=False)
+        target_model = getattr(instance.pi0, "target_model", None)
+        if target_file is not None and target_model is not None:
+            safetensors.torch.load_model(target_model, target_file, strict=False)
 
         return instance
 

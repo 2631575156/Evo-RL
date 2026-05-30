@@ -13,6 +13,14 @@ set -euo pipefail
 # Point --value.pretrained_path at π0.5 ckpt (e.g. lerobot/pi05_base; auto-downloads from HF).
 # Loss masks (defaults): progress on expert, TD on expert+autonomous.
 # Do NOT filter dataset to expert-only; use trajectory_types='[expert,autonomous]' or None.
+#
+# After training, visualize predicted values (overlay videos under output_dir/viz/):
+#   ./scripts/vis_value_rise.sh \
+#     --inference.checkpoint_path=outputs/value_train/rise_value_example \
+#     --inference.checkpoint_ref=last \
+#     --dataset.repo_id=socks6000 \
+#     --dataset.root=/mnt/data3/dataset/lerobot_socks_sft3000_auto1300_vr800/ \
+#     --viz.episodes=all
 
 accelerate launch \
   --mixed_precision=bf16 \
