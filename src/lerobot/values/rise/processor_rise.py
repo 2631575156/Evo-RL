@@ -185,13 +185,22 @@ def select_state_for_rise_prompt(state: np.ndarray, *, time_index: int = 0) -> n
     raise ValueError(f"Unsupported state rank for RISE prompt: {arr.ndim}")
 
 
+def _clean_rise_task_text(task: str) -> str:
+    return task.strip().replace("_", " ").replace("\n", " ")
+
+
+def build_rise_task_only_prompt(task: str) -> str:
+    """Build task-only prompt text (matches PaligemmaTokenizer with state=None)."""
+    return _clean_rise_task_text(task)
+
+
 def build_rise_pi05_full_prompt(task: str, state: np.ndarray, *, max_state_dim: int) -> str:
     """Build the Pi0.5 text prompt used by RISE value training."""
     state = select_state_for_rise_prompt(state)
     state = _pad_state_np(state, max_state_dim)
     discretized_state = np.digitize(state, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
     state_str = " ".join(map(str, discretized_state.tolist()))
-    cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
+    cleaned_text = _clean_rise_task_text(task)
     return f"Task: {cleaned_text}, State: {state_str};\nAction: "
 
 
@@ -208,21 +217,30 @@ class RisePromptTokenInfo:
 
 def inspect_rise_prompt_tokenization(
     task: str,
-    state: np.ndarray,
+    state: np.ndarray | None,
     *,
     max_state_dim: int,
     tokenizer_max_length: int,
+    include_state_in_prompt: bool = True,
 ) -> RisePromptTokenInfo:
-    """Tokenize a RISE Pi0.5 prompt and report pre/post token lengths."""
+    """Tokenize a RISE prompt and report pre/post token lengths."""
     ensure_openpi_value_path()
     from openpi_value.models.tokenizer import PaligemmaTokenizer
 
-    state = select_state_for_rise_prompt(state)
-    state = _pad_state_np(state, max_state_dim)
-    full_prompt = build_rise_pi05_full_prompt(task, state, max_state_dim=max_state_dim)
+    if include_state_in_prompt:
+        if state is None:
+            raise ValueError("state is required when include_state_in_prompt=True.")
+        state = select_state_for_rise_prompt(state)
+        state = _pad_state_np(state, max_state_dim)
+        full_prompt = build_rise_pi05_full_prompt(task, state, max_state_dim=max_state_dim)
+        tokenize_state = state
+    else:
+        full_prompt = build_rise_task_only_prompt(task)
+        tokenize_state = None
+
     tokenizer = PaligemmaTokenizer(max_len=tokenizer_max_length)
     raw_token_len = len(tokenizer._tokenizer.encode(full_prompt, add_bos=True))
-    tokens, mask = tokenizer.tokenize(task, state=state)
+    tokens, mask = tokenizer.tokenize(task, state=tokenize_state)
     final_token_len = int(np.sum(mask))
     was_truncated = raw_token_len > tokenizer_max_length
     was_padded = raw_token_len < tokenizer_max_length
@@ -237,6 +255,24 @@ def inspect_rise_prompt_tokenization(
     )
 
 
+def tokenize_rise_prompt(
+    task: str,
+    state: np.ndarray | None,
+    *,
+    max_state_dim: int,
+    tokenizer_max_length: int,
+    include_state_in_prompt: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    info = inspect_rise_prompt_tokenization(
+        task,
+        state,
+        max_state_dim=max_state_dim,
+        tokenizer_max_length=tokenizer_max_length,
+        include_state_in_prompt=include_state_in_prompt,
+    )
+    return info.tokens, info.mask
+
+
 def tokenize_rise_pi05_prompt(
     task: str,
     state: np.ndarray,
@@ -244,13 +280,14 @@ def tokenize_rise_pi05_prompt(
     max_state_dim: int,
     tokenizer_max_length: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    info = inspect_rise_prompt_tokenization(
+    """Backward-compatible alias for Pi0.5 Task+State prompt tokenization."""
+    return tokenize_rise_prompt(
         task,
         state,
         max_state_dim=max_state_dim,
         tokenizer_max_length=tokenizer_max_length,
+        include_state_in_prompt=True,
     )
-    return info.tokens, info.mask
 
 
 @ProcessorStepRegistry.register(name="rise_quantile_normalize")
@@ -323,6 +360,16 @@ class RisePreparePromptProcessorStep(ProcessorStep):
     state_feature: str
     max_state_dim: int
     tokenizer_max_length: int
+    include_state_in_prompt: bool = True
+
+    def get_config(self) -> dict[str, Any]:
+        return {
+            "task_key": self.task_key,
+            "state_feature": self.state_feature,
+            "max_state_dim": self.max_state_dim,
+            "tokenizer_max_length": self.tokenizer_max_length,
+            "include_state_in_prompt": self.include_state_in_prompt,
+        }
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         transition = transition.copy()
@@ -337,22 +384,31 @@ class RisePreparePromptProcessorStep(ProcessorStep):
         else:
             tasks = list(tasks_raw)
 
-        state = observation[self.state_feature]
-        if not isinstance(state, torch.Tensor):
-            state = torch.as_tensor(state)
-        if state.ndim == 1:
-            state = state.unsqueeze(0)
-        state = _pad_last_dim(state.detach().to(dtype=torch.float32, device="cpu"), self.max_state_dim)
+        state = None
+        if self.include_state_in_prompt:
+            if self.state_feature not in observation:
+                raise KeyError(
+                    f"Missing state feature '{self.state_feature}' while include_state_in_prompt=True."
+                )
+            state = observation[self.state_feature]
+            if not isinstance(state, torch.Tensor):
+                state = torch.as_tensor(state)
+            if state.ndim == 1:
+                state = state.unsqueeze(0)
+            state = _pad_last_dim(state.detach().to(dtype=torch.float32, device="cpu"), self.max_state_dim)
 
         token_batches = []
         mask_batches = []
         for i, task in enumerate(tasks):
-            state_i = select_state_for_rise_prompt(state[i].numpy())
-            tokens, mask = tokenize_rise_pi05_prompt(
+            state_i = None
+            if self.include_state_in_prompt:
+                state_i = select_state_for_rise_prompt(state[i].numpy())
+            tokens, mask = tokenize_rise_prompt(
                 task,
                 state_i,
                 max_state_dim=self.max_state_dim,
                 tokenizer_max_length=self.tokenizer_max_length,
+                include_state_in_prompt=self.include_state_in_prompt,
             )
             token_batches.append(tokens)
             mask_batches.append(mask)
@@ -468,6 +524,7 @@ def make_rise_pre_post_processors(
             state_feature=config.state_feature,
             max_state_dim=config.action_dim,
             tokenizer_max_length=config.tokenizer_max_length,
+            include_state_in_prompt=config.include_state_in_prompt,
         ),
         RisePrepareImagesProcessorStep(
             camera_features=camera_features,

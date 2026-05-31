@@ -109,6 +109,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--value.tokenizer_max_length", dest="tokenizer_max_length", type=int, default=200)
     parser.add_argument("--value.task_field", dest="task_field", type=str, default="task")
     parser.add_argument("--value.state_feature", dest="state_feature", type=str, default=OBS_STATE)
+    parser.add_argument(
+        "--value.include_state_in_prompt",
+        dest="include_state_in_prompt",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include discretized joint state in the language prompt (default: true).",
+    )
     parser.add_argument("--max_frames", type=int, default=1000)
     parser.add_argument("--show_examples", type=int, default=3)
     parser.add_argument("--show_truncated_only", action="store_true")
@@ -139,6 +146,7 @@ def main() -> None:
         tokenizer_max_length=args.tokenizer_max_length,
         task_field=args.task_field,
         state_feature=args.state_feature,
+        include_state_in_prompt=args.include_state_in_prompt,
     )
 
     ds_meta = LeRobotDatasetMetadata(args.repo_id, root=args.root)
@@ -185,17 +193,20 @@ def main() -> None:
             continue
 
         task = _extract_task(sample)
-        state = select_state_for_rise_prompt(_extract_state(sample, args.state_feature))
-        normalized_state = normalize_rise_state_np(
-            state,
-            norm_stats,
-            max_state_dim=args.action_dim,
-        )
+        normalized_state = None
+        if args.include_state_in_prompt:
+            state = select_state_for_rise_prompt(_extract_state(sample, args.state_feature))
+            normalized_state = normalize_rise_state_np(
+                state,
+                norm_stats,
+                max_state_dim=args.action_dim,
+            )
         info = inspect_rise_prompt_tokenization(
             task,
             normalized_state,
             max_state_dim=args.action_dim,
             tokenizer_max_length=args.tokenizer_max_length,
+            include_state_in_prompt=args.include_state_in_prompt,
         )
 
         raw_lengths.append(info.raw_token_len)

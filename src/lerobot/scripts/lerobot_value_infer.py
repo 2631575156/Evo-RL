@@ -42,7 +42,7 @@ from lerobot.utils.checkpoint_utils import resolve_pretrained_model_dir
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.random_utils import set_seed
 from lerobot.utils.recording_annotations import EPISODE_SUCCESS, resolve_episode_success_label
-from lerobot.utils.utils import init_logging, inside_slurm
+from lerobot.utils.utils import init_logging, inside_slurm, tensor_to_numpy_f32
 from lerobot.values.pistar06.configuration_pistar06 import Pistar06Config
 from lerobot.values.pistar06.modeling_pistar06 import (
     EpisodeTargetInfo,
@@ -420,6 +420,7 @@ def _export_visualization_outputs(
         viz_num=cfg.viz.num,
         seed=cfg.seed,
         episode_trajectory_types=getattr(dataset, "episode_trajectory_types", None),
+        show_indicator=cfg.viz.show_indicator,
     )
     logging.info("Exported %d overlay videos to %s", len(written_videos), viz_output_dir)
     return [str(path) for path in written_videos]
@@ -554,8 +555,8 @@ def run_value_inference_pipeline(
             gathered_val = accelerator.gather_for_metrics(predicted_value)
 
             if accelerator.is_main_process:
-                idx_np = gathered_idx.detach().cpu().numpy().astype(np.int64, copy=False).reshape(-1)
-                val_np = gathered_val.detach().cpu().numpy().astype(np.float32, copy=False).reshape(-1)
+                idx_np = tensor_to_numpy_f32(gathered_idx).astype(np.int64, copy=False).reshape(-1)
+                val_np = tensor_to_numpy_f32(gathered_val).reshape(-1)
                 prediction_lookup[idx_np] = val_np
                 prediction_seen[idx_np] = True
 

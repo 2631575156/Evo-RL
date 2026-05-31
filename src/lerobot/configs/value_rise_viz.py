@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 import draccus
 
 from lerobot.configs.default import DatasetConfig
+from lerobot.configs.parser import parse_arg
 from lerobot.configs.value import (
     ValueInferenceCheckpointConfig,
     ValueInferenceRuntimeConfig,
@@ -26,7 +28,13 @@ class ValueRiseVizPipelineConfig:
         default_factory=lambda: ValueInferenceCheckpointConfig(checkpoint_path="")
     )
     runtime: ValueInferenceRuntimeConfig = field(default_factory=ValueInferenceRuntimeConfig)
-    viz: ValueInferenceVizConfig = field(default_factory=lambda: ValueInferenceVizConfig(enable=True))
+    viz: ValueInferenceVizConfig = field(
+        default_factory=lambda: ValueInferenceVizConfig(
+            enable=True,
+            show_indicator=False,
+            stratified_by_trajectory_type=True,
+        )
+    )
     value: RiseValueConfig = field(default_factory=RiseValueConfig)
     targets: ValueTargetsConfig = field(default_factory=ValueTargetsConfig)
 
@@ -40,6 +48,9 @@ class ValueRiseVizPipelineConfig:
     advantage_field: str = "complementary_info.advantage"
     indicator_field: str = "complementary_info.acp_indicator"
     compute_progress_mae: bool = True
+    compute_advantage: bool = True
+    advantage_chunk_size: int = 50
+    advantage_scaler: float = 1.0
     download_videos: bool = True
     tolerance_s: float = 1e-4
 
@@ -60,6 +71,22 @@ class ValueRiseVizPipelineConfig:
         self.inference.validate()
         self.runtime.validate()
         self.viz.validate()
+
+        # Draccus rebuilds nested ``viz`` from class defaults when any ``--viz.*`` CLI flag is set.
+        viz_updates: dict[str, bool] = {}
+        if parse_arg("viz.show_indicator") is None:
+            viz_updates["show_indicator"] = False
+        if parse_arg("viz.enable") is None:
+            viz_updates["enable"] = True
+        if parse_arg("viz.stratified_by_trajectory_type") is None:
+            viz_updates["stratified_by_trajectory_type"] = True
+        if parse_arg("viz.show_advantage") is None:
+            viz_updates["show_advantage"] = True
+        if viz_updates:
+            self.viz = dataclasses.replace(self.viz, **viz_updates)
+
+        if self.advantage_chunk_size <= 0:
+            raise ValueError("'advantage_chunk_size' must be > 0.")
 
         if self.value.type != "rise":
             raise ValueError("lerobot_value_rise_viz requires '--value.type=rise'.")

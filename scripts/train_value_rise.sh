@@ -13,6 +13,7 @@ set -euo pipefail
 # Point --value.pretrained_path at π0.5 ckpt (e.g. lerobot/pi05_base; auto-downloads from HF).
 # Loss masks (defaults): progress on expert, TD on expert+autonomous.
 # Do NOT filter dataset to expert-only; use trajectory_types='[expert,autonomous]' or None.
+# Task-only prompt (no joint state in language): --value.include_state_in_prompt=false
 #
 # After training, visualize predicted values (overlay videos under output_dir/viz/):
 #   ./scripts/vis_value_rise.sh \
@@ -31,14 +32,15 @@ accelerate launch \
   --value.scheduler_warmup_steps=2000 \
   --value.scheduler_decay_steps=50000 \
   --value.scheduler_decay_lr=2.5e-6 \
+  --value.include_state_in_prompt=false \
   --batch_size=16 \
   --steps=50000 \
   --save_freq=5000 \
   --save_checkpoint=true \
   --wandb.enable=true  \
   --wandb.disable_artifact=true  \
-  --job_name=value_rise_model \
+  --job_name=value_rise_model_nostate_cluster3 \
   --dataset.repo_id=socks6000 \
   --dataset.root=/mnt/data3/dataset/lerobot_socks_sft3000_auto1300_vr800/ \
   --dataset.trajectory_types='[expert,autonomous]' \
-  --output_dir=outputs/value_train/rise_value_example
+  --output_dir=outputs/value_train/rise_value_nostate

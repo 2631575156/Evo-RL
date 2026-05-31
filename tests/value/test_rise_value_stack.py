@@ -36,8 +36,10 @@ from lerobot.values.rise.processor_rise import (
     RiseQuantileNormalizeProcessorStep,
     _dataset_stats_to_rise_norm_stats,
     build_rise_pi05_full_prompt,
+    build_rise_task_only_prompt,
     make_rise_pre_post_processors,
     inspect_rise_prompt_tokenization,
+    RisePreparePromptProcessorStep,
     resolve_rise_norm_stats,
     rise_batch_to_transition,
     select_state_for_rise_prompt,
@@ -188,6 +190,7 @@ def test_inspect_rise_prompt_tokenization_reports_truncation():
             state,
             max_state_dim=32,
             tokenizer_max_length=200,
+            include_state_in_prompt=True,
         )
 
     assert info.raw_token_len == 205
@@ -195,6 +198,95 @@ def test_inspect_rise_prompt_tokenization_reports_truncation():
     assert info.was_truncated is True
     assert info.was_padded is False
     assert "Task: task, State:" in info.full_prompt
+
+
+def test_tokenize_rise_prompt_task_only():
+    class _FakePaligemmaTokenizer:
+        def __init__(self, max_len: int):
+            self._max_len = max_len
+
+        def tokenize(self, prompt, state=None, action_advantage=None):
+            del action_advantage
+            assert state is None
+            cleaned = prompt.strip().replace("_", " ").replace("\n", " ")
+            tokens = [1, 2, 3]
+            mask = [True] * len(tokens)
+            if len(tokens) < self._max_len:
+                pad = self._max_len - len(tokens)
+                tokens = tokens + [0] * pad
+                mask = mask + [False] * pad
+            return np.asarray(tokens), np.asarray(mask)
+
+    ensure_openpi_value_path()
+    with patch("openpi_value.models.tokenizer.PaligemmaTokenizer", _FakePaligemmaTokenizer):
+        info = inspect_rise_prompt_tokenization(
+            "pick_sock",
+            None,
+            max_state_dim=32,
+            tokenizer_max_length=10,
+            include_state_in_prompt=False,
+        )
+
+    assert info.full_prompt == build_rise_task_only_prompt("pick_sock")
+    assert "State:" not in info.full_prompt
+    assert info.final_token_len == 3
+
+
+def test_rise_prepare_prompt_step_respects_include_state_flag():
+    class _FakePaligemmaTokenizer:
+        def __init__(self, max_len: int):
+            self._max_len = max_len
+            self._tokenizer = self
+
+        def encode(self, _prompt, add_bos=True):
+            del add_bos
+            return [0]
+
+    ensure_openpi_value_path()
+    with patch("openpi_value.models.tokenizer.PaligemmaTokenizer", _FakePaligemmaTokenizer):
+        step_with_state = RisePreparePromptProcessorStep(
+            task_key="task",
+            state_feature=OBS_STATE,
+            max_state_dim=4,
+            tokenizer_max_length=200,
+            include_state_in_prompt=True,
+        )
+        step_task_only = RisePreparePromptProcessorStep(
+            task_key="task",
+            state_feature=OBS_STATE,
+            max_state_dim=4,
+            tokenizer_max_length=200,
+            include_state_in_prompt=False,
+        )
+
+        transition = {
+            TransitionKey.OBSERVATION: {OBS_STATE: torch.zeros(4, dtype=torch.float32)},
+            TransitionKey.ACTION: None,
+            TransitionKey.REWARD: 0.0,
+            TransitionKey.DONE: False,
+            TransitionKey.TRUNCATED: False,
+            TransitionKey.INFO: {},
+            TransitionKey.COMPLEMENTARY_DATA: {"task": "fold_box"},
+        }
+        out_state = step_with_state(transition)
+        out_task = step_task_only(transition)
+
+    assert "Task: fold box, State:" in build_rise_pi05_full_prompt(
+        "fold_box", np.zeros(4, dtype=np.float32), max_state_dim=4
+    )
+    assert build_rise_task_only_prompt("fold_box") == "fold box"
+    assert RISE_TOKENIZED_PROMPT_KEY in out_state[TransitionKey.OBSERVATION]
+    assert RISE_TOKENIZED_PROMPT_KEY in out_task[TransitionKey.OBSERVATION]
+
+
+def test_make_rise_pre_post_processors_passes_include_state_flag():
+    cfg = RiseValueConfig(include_state_in_prompt=False, device="cpu")
+    dataset_stats = _make_lerobot_dataset_stats(2)
+    preprocessor, _ = make_rise_pre_post_processors(cfg, dataset_stats=dataset_stats)
+    prompt_step = next(
+        step for step in preprocessor.steps if isinstance(step, RisePreparePromptProcessorStep)
+    )
+    assert prompt_step.include_state_in_prompt is False
 
 
 def test_normalize_hf_repo_id():

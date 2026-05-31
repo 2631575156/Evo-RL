@@ -37,6 +37,11 @@ def inside_slurm():
     return "SLURM_JOB_ID" in os.environ
 
 
+def tensor_to_numpy_f32(tensor: torch.Tensor) -> np.ndarray:
+    """Convert a tensor to a float32 numpy array (supports bf16/fp16 autocast outputs)."""
+    return tensor.detach().to(dtype=torch.float32).cpu().numpy()
+
+
 def auto_select_torch_device() -> torch.device:
     """Tries to select automatically a torch device."""
     if torch.cuda.is_available():

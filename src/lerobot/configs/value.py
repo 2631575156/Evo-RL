@@ -105,6 +105,9 @@ class ValueInferenceVizConfig:
     frame_storage_mode: str = "memory"
     smooth_window: int = 1
     num: int | None = None
+    show_indicator: bool = True
+    show_advantage: bool = False
+    stratified_by_trajectory_type: bool = False
 
     def validate(self) -> None:
         if not self.episodes:

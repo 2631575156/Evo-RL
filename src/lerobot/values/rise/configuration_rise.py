@@ -60,6 +60,8 @@ class RiseValueConfig(PreTrainedConfig):
 
     # Data / IO
     task_field: str = "task"
+    # When False, language prompt uses task text only (RISE value_release style).
+    include_state_in_prompt: bool = True
     state_feature: str = OBS_STATE
     action_key: str = ACTION
     camera_features: list[str] = field(default_factory=list)
