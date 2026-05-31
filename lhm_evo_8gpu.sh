@@ -1,0 +1,23 @@
+accelerate launch \
+    --multi_gpu --mixed_precision=bf16 \
+    -m lerobot.scripts.lerobot_train \
+    --dataset.use_imagenet_stats=false \
+    --policy.type=pi05 \
+    --policy.pretrained_path=lerobot/pi05_base \
+    --steps=50000 \
+    --batch_size=32 \
+    --policy.dtype=bfloat16 \
+    --policy.gradient_checkpointing=true \
+    --policy.device=cuda \
+    --policy.push_to_hub=false \
+    --wandb.enable=true \
+    --wandb.disable_artifact=true \
+    --save_freq=5000 \
+    --job_name=task_8 \
+    --dataset.repo_id=lerobot_coffee_v5_all_upto0525 \
+    --dataset.root=/mnt/efs_1/lerobot_coffee_v5_all_upto0525 \
+    --output_dir=./outputs/0530_5e7_25000 \
+    --policy.optimizer_lr=2.5e-5 \
+    --policy.scheduler_decay_lr=5e-7 \
+    --policy.scheduler_decay_steps=25000
+
