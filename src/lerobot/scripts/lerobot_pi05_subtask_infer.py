@@ -16,6 +16,7 @@
 
 import argparse
 import logging
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -35,7 +36,7 @@ from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 from lerobot.policies.pi05.modeling_pi05 import make_att_2d_masks, pad_vector
 from lerobot.processor.tokenizer_processor import TokenizerProcessorStep
-from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_STATE, OPENPI_ATTENTION_MASK_VALUE
 from lerobot.utils.import_utils import _transformers_available, register_third_party_plugins
 from lerobot.utils.utils import auto_select_torch_device, get_safe_torch_device, init_logging
 
@@ -117,9 +118,13 @@ def _build_state_str(normalized_state: torch.Tensor, max_state_dim: int) -> str:
 
 
 def _build_subtask_prefix_prompt(task: str, normalized_state: torch.Tensor, max_state_dim: int) -> str:
+    # NOTE: no trailing space after "Subtask:". SentencePiece would otherwise emit a
+    # standalone "▁" token that never appears in the training prompt (where the
+    # subtask text immediately follows, absorbing the space). Ending the prefix at
+    # ":" matches training's CE input position exactly.
     state_str = _build_state_str(normalized_state, max_state_dim)
     cleaned_task = _clean_text(task)
-    return f"Task: {cleaned_task}, State: {state_str}, Subtask: "
+    return f"Task: {cleaned_task}, State: {state_str}, Subtask:"
 
 
 def _build_action_prompt(task: str, normalized_state: torch.Tensor, max_state_dim: int, subtask: str) -> str:
@@ -139,112 +144,135 @@ def _count_prompt_tokens(tokenizer, prompt: str) -> int:
     return int(tokenized["attention_mask"][0].sum().item())
 
 
-def _decode_visible_prompt(tokenizer, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> str:
-    if input_ids.ndim == 2:
-        input_ids = input_ids[0]
-    if attention_mask.ndim == 2:
-        attention_mask = attention_mask[0]
-
-    visible_ids = input_ids[attention_mask.to(dtype=torch.bool)].detach().cpu().tolist()
-    return tokenizer.decode(visible_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+def _scaled_lang_embed(policy, token_ids: torch.Tensor) -> torch.Tensor:
+    """Embed language tokens and apply the sqrt(dim) scaling used inside embed_prefix."""
+    emb = policy.model.paligemma_with_expert.embed_language_tokens(token_ids)
+    return emb * math.sqrt(emb.shape[-1])
 
 
-def _next_token_logits(
-    policy,
-    images,
-    img_masks,
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
-    prompt_len: int,
+def _resolve_tail_token_ids(tokenizer, device: torch.device) -> torch.Tensor:
+    """Tokenize the literal tail ';\\nAction: ' so we can append it after the AR-generated subtask.
+
+    Matches training's processor template: ``head + segment + "\\nAction: "`` where ``segment`` ends
+    with ``;``. We rely on the AR loop to emit ``;`` itself, so the tail is just ``\\nAction: ``.
+    """
+    encoded = tokenizer("\nAction: ", add_special_tokens=False, return_tensors="pt")
+    return encoded["input_ids"].to(device=device, dtype=torch.long)
+
+
+def _resolve_semicolon_token_id(tokenizer) -> int:
+    """Best-effort lookup of the standalone ';' token id used as the subtask terminator."""
+    ids = tokenizer(";", add_special_tokens=False)["input_ids"]
+    if len(ids) == 1:
+        return int(ids[0])
+    # Fall back: take the last id from a context that ends in ';'.
+    ids = tokenizer("a;", add_special_tokens=False)["input_ids"]
+    return int(ids[-1])
+
+
+def _build_4d_mask(
+    cached_pad_mask: torch.Tensor,
+    new_q_len: int,
+    dtype: torch.dtype,
+    device: torch.device,
 ) -> torch.Tensor:
-    masks = attention_mask.to(dtype=torch.bool)
+    """4D attention mask for KV-cache extension.
 
-    # Match train-time prefix-lm behavior for subtask CE:
-    # prompt part stays bidirectional, generated subtask part is causal.
-    subtask_loss_mask = torch.zeros_like(masks, dtype=torch.bool)
-    if input_ids.shape[1] > prompt_len:
-        subtask_loss_mask[:, prompt_len:] = True
-
-    prefix_embs, prefix_pad_masks, prefix_att_masks = policy.model.embed_prefix(
-        images,
-        img_masks,
-        input_ids,
-        masks,
-        subtask_loss_mask=subtask_loss_mask,
+    ``cached_pad_mask`` has shape ``[B, cached_len]`` (True = valid cached position).
+    Returns a ``[B, 1, new_q_len, cached_len + new_q_len]`` float mask where new queries
+    can see (i) every valid cached position and (ii) every other new query in the same
+    forward (bidirectional within the new block). This matches the training behavior of
+    the ``\\nAction:`` segment (mask_ar=0, same block as the last subtask token) and is
+    also correct for a single AR step (where new_q_len=1 and the "bidirectional" block
+    is trivially just the single new query).
+    """
+    bsize, cached_len = cached_pad_mask.shape
+    cached_part = cached_pad_mask[:, None, None, :].expand(bsize, 1, new_q_len, cached_len)
+    new_block = torch.ones(bsize, 1, new_q_len, new_q_len, dtype=torch.bool, device=device)
+    visible = torch.cat([cached_part, new_block], dim=-1)
+    return torch.where(
+        visible,
+        torch.zeros((), dtype=dtype, device=device),
+        torch.tensor(OPENPI_ATTENTION_MASK_VALUE, dtype=dtype, device=device),
     )
 
-    att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-    position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-    att_2d_masks_4d = policy.model._prepare_attention_masks_4d(att_2d_masks)
 
-    # Keep inference path consistent with PI05Policy.sample_actions: force eager
-    # attention to avoid SDPA bias dtype mismatch when model runs in bf16.
-    policy.model.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
-    att_2d_masks_4d = att_2d_masks_4d.to(dtype=prefix_embs.dtype)
-
-    (prefix_out, _), _ = policy.model.paligemma_with_expert.forward(
-        attention_mask=att_2d_masks_4d,
-        position_ids=position_ids,
-        past_key_values=None,
-        inputs_embeds=[prefix_embs, None],
-        use_cache=False,
-    )
-
-    lang_hidden = prefix_out[:, -input_ids.shape[1] :, :]
-    last_pos = masks.to(torch.long).sum(dim=1) - 1
-    batch_idx = torch.arange(lang_hidden.shape[0], device=lang_hidden.device)
-    last_hidden = lang_hidden[batch_idx, last_pos]
-
-    lm_head = policy.model.paligemma_with_expert.paligemma.lm_head
-    return lm_head(last_hidden)
-
-
-def _generate_subtask_from_prefix(
+def _prefill_subtask_inference(
     policy,
     tokenizer,
-    processed_prefix_batch: dict[str, Any],
-    prefix_prompt: str,
+    images,
+    img_masks,
+    prefix_token_ids: torch.Tensor,
+    prefix_masks: torch.Tensor,
+    tail_token_ids: torch.Tensor,
+    semicolon_token_id: int,
     max_subtask_tokens: int,
-) -> tuple[str, str, list[int], str, bool]:
+) -> dict[str, Any]:
+    """End-to-end prefix prefill + AR subtask + tail mini-prefill via KV cache extension.
+
+    Phase A: full forward over (images + prefix prompt) with ``use_cache=True`` to build
+             the KV cache. Last prefix-position hidden gives logits for the first
+             subtask token.
+    Phase B: incremental AR — each step embeds a single new token, runs ``forward`` with
+             the existing past_key_values to extend the cache by one position, and reads
+             logits for the next token. Terminates on ``;``, EOS, special token, or
+             ``max_subtask_tokens``.
+    Phase C: mini-prefill of the literal ``\\nAction: `` tail (one forward over K tokens)
+             so the cache ends in the exact same prefix layout the action expert was
+             trained against.
+
+    Returns the extended KV cache plus the cumulative pad mask used by ``denoise_step``.
+    """
     device = next(policy.parameters()).device
+    bsize = prefix_token_ids.shape[0]
+    if bsize != 1:
+        raise NotImplementedError("Prefill subtask inference currently assumes batch size 1.")
 
-    tokenized = tokenizer(
-        prefix_prompt,
-        return_tensors="pt",
-        padding=False,
-        truncation=False,
-    )
-    input_ids = tokenized["input_ids"].to(device=device)
-    attention_mask = tokenized["attention_mask"].to(device=device, dtype=torch.bool)
-    prompt_len = input_ids.shape[1]
+    # Force eager attention for both towers to avoid SDPA bias dtype mismatch in bf16.
+    policy.model.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+    policy.model.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
-    images, img_masks = policy._preprocess_images(processed_prefix_batch)
-
-    generated_ids: list[int] = []
     all_special_ids = set(tokenizer.all_special_ids)
     eos_token_id = tokenizer.eos_token_id
+
+    # --- Phase A: prefill prefix (images + "Task:..., Subtask:") ---
+    prefix_embs, prefix_pad_masks, prefix_att_masks = policy.model.embed_prefix(
+        images, img_masks, prefix_token_ids, prefix_masks
+    )
+    prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+    prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+    prefix_att_4d = policy.model._prepare_attention_masks_4d(prefix_att_2d).to(prefix_embs.dtype)  # noqa: SLF001
+
+    (prefix_out, _), past_key_values = policy.model.paligemma_with_expert.forward(
+        attention_mask=prefix_att_4d,
+        position_ids=prefix_position_ids,
+        past_key_values=None,
+        inputs_embeds=[prefix_embs, None],
+        use_cache=True,
+    )
+
+    lm_head = policy.model.paligemma_with_expert.paligemma.lm_head
+    last_pos = prefix_pad_masks.to(torch.long).sum(dim=1) - 1  # [B]
+    batch_idx = torch.arange(bsize, device=device)
+    last_hidden = prefix_out[batch_idx, last_pos]
+    logits = lm_head(last_hidden)
+
+    cached_len = prefix_embs.shape[1]
+    cumulative_pad_mask = prefix_pad_masks.clone()
+    mask_dtype = prefix_embs.dtype
+
+    # --- Phase B: AR decode (one token per forward, KV cache extends each step) ---
+    generated_ids: list[int] = []
     stop_reason = "max_subtask_tokens"
     used_special_fallback = False
 
     for _ in range(max_subtask_tokens):
-        logits = _next_token_logits(
-            policy,
-            images,
-            img_masks,
-            input_ids,
-            attention_mask,
-            prompt_len=prompt_len,
-        )
         next_id = int(torch.argmax(logits, dim=-1).item())
         if next_id in all_special_ids:
-            # Fallback: pick the best non-special token instead of stopping
-            # immediately on a special token. This helps diagnose whether the
-            # model has meaningful non-special alternatives.
             alt_logits = logits.clone()
-            vocab_size = alt_logits.shape[-1]
-            valid_special_ids = [sid for sid in all_special_ids if 0 <= sid < vocab_size]
-            if valid_special_ids:
-                alt_logits[:, valid_special_ids] = torch.finfo(alt_logits.dtype).min
+            valid_specials = [sid for sid in all_special_ids if 0 <= sid < alt_logits.shape[-1]]
+            if valid_specials:
+                alt_logits[:, valid_specials] = torch.finfo(alt_logits.dtype).min
             alt_id = int(torch.argmax(alt_logits, dim=-1).item())
             if alt_id not in all_special_ids:
                 next_id = alt_id
@@ -252,13 +280,25 @@ def _generate_subtask_from_prefix(
 
         generated_ids.append(next_id)
 
-        next_token = torch.tensor([[next_id]], dtype=input_ids.dtype, device=device)
-        input_ids = torch.cat([input_ids, next_token], dim=1)
-        next_mask = torch.ones((1, 1), dtype=torch.bool, device=device)
-        attention_mask = torch.cat([attention_mask, next_mask], dim=1)
+        new_ids = torch.tensor([[next_id]], dtype=torch.long, device=device)
+        new_emb = _scaled_lang_embed(policy, new_ids).to(mask_dtype)
+        att_4d = _build_4d_mask(cumulative_pad_mask, new_q_len=1, dtype=mask_dtype, device=device)
+        new_position_ids = torch.tensor([[cached_len]], dtype=torch.long, device=device)
 
-        visible_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
-        if ";" in visible_text:
+        (new_out, _), past_key_values = policy.model.paligemma_with_expert.forward(
+            attention_mask=att_4d,
+            position_ids=new_position_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=[new_emb, None],
+            use_cache=True,
+        )
+
+        cached_len += 1
+        cumulative_pad_mask = torch.cat(
+            [cumulative_pad_mask, torch.ones(bsize, 1, dtype=torch.bool, device=device)], dim=1
+        )
+
+        if next_id == semicolon_token_id:
             stop_reason = "semicolon"
             break
         if eos_token_id is not None and next_id == eos_token_id:
@@ -268,14 +308,94 @@ def _generate_subtask_from_prefix(
             stop_reason = "special_token"
             break
 
-    # Keep raw text unstripped for debugging; this can reveal outputs like "\n".
+        # Safety net: catch ';' that the tokenizer might have merged into a longer token.
+        decoded_so_far = tokenizer.decode(generated_ids, skip_special_tokens=True)
+        if ";" in decoded_so_far:
+            stop_reason = "semicolon_via_decode"
+            break
+
+        logits = lm_head(new_out[:, 0, :])
+
+    # --- Phase C: mini-prefill the "\nAction: " tail in one shot (bidirectional within tail) ---
+    tail_ids = tail_token_ids.to(device=device, dtype=torch.long)
+    if tail_ids.dim() == 1:
+        tail_ids = tail_ids.unsqueeze(0)
+    if tail_ids.shape[0] == 1 and bsize > 1:
+        tail_ids = tail_ids.expand(bsize, -1)
+    K = tail_ids.shape[1]
+    tail_emb = _scaled_lang_embed(policy, tail_ids).to(mask_dtype)
+    tail_att_4d = _build_4d_mask(cumulative_pad_mask, new_q_len=K, dtype=mask_dtype, device=device)
+    tail_position_ids = (
+        torch.arange(cached_len, cached_len + K, device=device).unsqueeze(0).expand(bsize, -1)
+    )
+
+    (_, _), past_key_values = policy.model.paligemma_with_expert.forward(
+        attention_mask=tail_att_4d,
+        position_ids=tail_position_ids,
+        past_key_values=past_key_values,
+        inputs_embeds=[tail_emb, None],
+        use_cache=True,
+    )
+
+    cached_len += K
+    cumulative_pad_mask = torch.cat(
+        [cumulative_pad_mask, torch.ones(bsize, K, dtype=torch.bool, device=device)], dim=1
+    )
+
     raw_subtask = tokenizer.decode(generated_ids, skip_special_tokens=True)
-    if ";" in raw_subtask:
-        clean_subtask = raw_subtask.split(";", 1)[0]
-    else:
-        clean_subtask = raw_subtask
+    clean_subtask = raw_subtask.split(";", 1)[0] if ";" in raw_subtask else raw_subtask
     clean_subtask = clean_subtask.strip()
-    return raw_subtask, clean_subtask, generated_ids, stop_reason, used_special_fallback
+
+    return {
+        "generated_ids": generated_ids,
+        "raw_subtask": raw_subtask,
+        "clean_subtask": clean_subtask,
+        "stop_reason": stop_reason,
+        "used_special_fallback": used_special_fallback,
+        "past_key_values": past_key_values,
+        "cumulative_pad_mask": cumulative_pad_mask,
+        "cached_len": cached_len,
+        "prefix_token_count": int(prefix_pad_masks.sum().item()),
+    }
+
+
+def _denoise_actions_with_cache(
+    policy,
+    past_key_values,
+    cumulative_pad_mask: torch.Tensor,
+    num_steps: int | None = None,
+) -> torch.Tensor:
+    """Phase D: flow-matching denoising consuming the prefilled KV cache only.
+
+    Reuses ``PI05Pytorch.denoise_step`` so the action-expert side of the joint forward is
+    bit-identical with ``sample_actions``; the cache stays unchanged for all denoise steps.
+    Returns actions sliced to the dataset's original action dim.
+    """
+    model = policy.model
+    config = policy.config
+    device = next(model.parameters()).device
+
+    if num_steps is None:
+        num_steps = config.num_inference_steps
+
+    bsize = cumulative_pad_mask.shape[0]
+    noise_shape = (bsize, config.chunk_size, config.max_action_dim)
+    x_t = model.sample_noise(noise_shape, device)
+    dt = -1.0 / num_steps
+
+    for step in range(num_steps):
+        time = 1.0 + step * dt
+        time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(bsize)
+        v_t = model.denoise_step(
+            prefix_pad_masks=cumulative_pad_mask,
+            past_key_values=past_key_values,
+            x_t=x_t,
+            timestep=time_tensor,
+        )
+        x_t = x_t + dt * v_t
+
+    original_dim = config.output_features[ACTION].shape[0]
+    return x_t[:, :, :original_dim]
 
 
 def _compute_action_metrics(pred_action: np.ndarray, gt_action: np.ndarray) -> tuple[float, float]:
@@ -428,6 +548,15 @@ def run_subtask_inference(args: argparse.Namespace) -> None:
         tokenizer_step.padding_side,
     )
 
+    # Cache constants that the prefill loop reuses across all samples.
+    tail_token_ids = _resolve_tail_token_ids(tokenizer, device=device)
+    semicolon_token_id = _resolve_semicolon_token_id(tokenizer)
+    logging.info(
+        "Tail token ids for '\\nAction: ': %s ; semicolon token id: %d",
+        tail_token_ids[0].tolist(),
+        semicolon_token_id,
+    )
+
     run_indices = _select_indices(
         dataset_len=len(dataset),
         sample_index=args.sample_index,
@@ -466,41 +595,50 @@ def run_subtask_inference(args: argparse.Namespace) -> None:
         )
         prefix_prompt_token_length = _count_prompt_tokens(tokenizer, prefix_prompt)
 
+        # Tokenize the prefix once for the prefill path (no padding / truncation: prefill
+        # walks the model layer-by-layer and is not bounded by tokenizer_max_length).
+        prefix_tokenized = tokenizer(
+            prefix_prompt, return_tensors="pt", padding=False, truncation=False
+        )
+        prefix_token_ids = prefix_tokenized["input_ids"].to(device=device, dtype=torch.long)
+        prefix_masks = prefix_tokenized["attention_mask"].to(device=device, dtype=torch.bool)
+
+        images, img_masks = policy._preprocess_images(processed_prefix_batch)
+
         with torch.inference_mode():
-            (
-                pred_subtask_raw,
-                pred_subtask_clean,
-                pred_subtask_ids,
-                pred_subtask_stop_reason,
-                pred_subtask_used_special_fallback,
-            ) = _generate_subtask_from_prefix(
+            result = _prefill_subtask_inference(
                 policy=policy,
                 tokenizer=tokenizer,
-                processed_prefix_batch=processed_prefix_batch,
-                prefix_prompt=prefix_prompt,
+                images=images,
+                img_masks=img_masks,
+                prefix_token_ids=prefix_token_ids,
+                prefix_masks=prefix_masks,
+                tail_token_ids=tail_token_ids,
+                semicolon_token_id=semicolon_token_id,
                 max_subtask_tokens=args.max_subtask_tokens,
             )
 
-            sample_for_action = dict(sample)
-            sample_for_action["subtask"] = pred_subtask_clean
-            processed_action_batch = preprocessor(sample_for_action)
-            action_prompt = _build_action_prompt(
-                task=str(sample["task"]),
-                normalized_state=processed_action_batch[OBS_STATE],
-                max_state_dim=policy.config.max_state_dim,
-                subtask=pred_subtask_clean,
+            pred_action = _denoise_actions_with_cache(
+                policy=policy,
+                past_key_values=result["past_key_values"],
+                cumulative_pad_mask=result["cumulative_pad_mask"],
             )
-            action_prompt_token_length_before_truncation = _count_prompt_tokens(tokenizer, action_prompt)
-            action_prompt_token_length_after_truncation = int(
-                processed_action_batch[OBS_LANGUAGE_ATTENTION_MASK].sum().item()
-            )
-            action_prompt_sent_to_model = _decode_visible_prompt(
-                tokenizer,
-                processed_action_batch[OBS_LANGUAGE_TOKENS],
-                processed_action_batch[OBS_LANGUAGE_ATTENTION_MASK],
-            )
-            pred_action = policy.predict_action_chunk(processed_action_batch)
             pred_action = postprocessor(pred_action)
+
+        pred_subtask_raw = result["raw_subtask"]
+        pred_subtask_clean = result["clean_subtask"]
+        pred_subtask_ids = result["generated_ids"]
+        pred_subtask_stop_reason = result["stop_reason"]
+        pred_subtask_used_special_fallback = result["used_special_fallback"]
+
+        # Equivalent prompt string the model effectively "saw" via the KV cache.
+        action_prompt_equivalent = _build_action_prompt(
+            task=str(sample["task"]),
+            normalized_state=processed_prefix_batch[OBS_STATE],
+            max_state_dim=policy.config.max_state_dim,
+            subtask=pred_subtask_clean,
+        )
+        action_prompt_token_length = _count_prompt_tokens(tokenizer, action_prompt_equivalent)
 
         pred_action_np = _to_numpy(pred_action.squeeze(0))
         gt_action_np = _to_numpy(sample[ACTION])
@@ -515,10 +653,9 @@ def run_subtask_inference(args: argparse.Namespace) -> None:
         print(f"episode_index: {episode_index}")
         print(f"frame_index: {frame_index}")
         print(f"checkpoint_path: {checkpoint_path}")
+        print(f"inference_path: prefill+kv_cache")
         print(f"tokenizer_max_length: {tokenizer_step.max_length}")
-        print(f"tokenizer_truncation_enabled: {tokenizer_step.truncation}")
-        print(f"subtask_prefix_prompt_token_length_before_truncation: {prefix_prompt_token_length}")
-        print(f"subtask_prefix_prompt_exceeds_tokenizer_limit: {prefix_prompt_token_length > tokenizer_step.max_length}")
+        print(f"subtask_prefix_prompt_token_length: {prefix_prompt_token_length}")
         print("prefix_prompt_for_subtask:")
         print(prefix_prompt)
         print(f"pred_subtask_raw: {pred_subtask_raw}")
@@ -530,16 +667,10 @@ def run_subtask_inference(args: argparse.Namespace) -> None:
         print(f"gt_subtask_raw: {gt_subtask_raw}")
         print(f"gt_subtask_clean: {gt_subtask_clean}")
         print(f"subtask_exact_match_clean: {subtask_match}")
-        print(f"action_prompt_token_length_before_truncation: {action_prompt_token_length_before_truncation}")
-        print(f"action_prompt_token_length_after_truncation: {action_prompt_token_length_after_truncation}")
-        print(
-            "action_prompt_was_truncated: "
-            f"{action_prompt_token_length_before_truncation > action_prompt_token_length_after_truncation}"
-        )
-        print("action_prompt_before_truncation:")
-        print(action_prompt)
-        print("action_prompt_sent_to_model:")
-        print(action_prompt_sent_to_model)
+        print(f"action_prompt_token_length: {action_prompt_token_length}")
+        print(f"prefill_total_cached_length: {result['cached_len']}")
+        print("action_prompt_equivalent (what the model saw via KV cache):")
+        print(action_prompt_equivalent)
         print(f"pred_action_shape: {pred_action_np.shape}")
         print(f"gt_action_shape: {gt_action_np.shape}")
         print(f"action_l1_mean: {action_l1:.8f}")
