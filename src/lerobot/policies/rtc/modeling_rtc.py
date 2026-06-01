@@ -209,8 +209,16 @@ class RTCProcessor:
         )
 
         with torch.enable_grad():
-            v_t = original_denoise_step_partial(x_t)
+            # IMPORTANT: enable grad on x_t BEFORE the forward pass so that the
+            # denoiser Jacobian (d v_t / d x_t) is captured in the autograd graph.
+            # If requires_grad_ is set *after* the forward (as before), v_t has no
+            # grad connection to x_t, so d x1_t / d x_t collapses to the identity
+            # and the PiGDM pseudo-inverse guidance degenerates into a plain
+            # inpainting correction. The reference implementation differentiates
+            # through the whole denoiser via jax.vjp(denoiser, x_t):
+            # https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/main/src/model.py
             x_t.requires_grad_(True)
+            v_t = original_denoise_step_partial(x_t)
 
             x1_t = x_t - time * v_t  # noqa: N806
             err = (prev_chunk_left_over - x1_t) * weights

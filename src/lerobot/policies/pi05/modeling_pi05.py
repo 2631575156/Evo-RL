@@ -56,6 +56,14 @@ class ActionSelectKwargs(TypedDict, total=False):
     inference_delay: int | None
     prev_chunk_left_over: Tensor | None
     execution_horizon: int | None
+    # Classifier-free guidance (CFGRL-style, applied per denoising step).
+    # When `cfg_scale` is set and the unconditional prompt tokens are provided,
+    # each step combines conditional and unconditional velocities as
+    #   v = v_uncond + cfg_scale * (v_cond - v_uncond)
+    # following https://github.com/kvfrans/cfgrl ogbench/agents/cfgrl.py
+    cfg_scale: float | None
+    uncond_tokens: Tensor | None
+    uncond_masks: Tensor | None
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -803,20 +811,31 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             )  # Use config max_action_dim for internal processing
             noise = self.sample_noise(actions_shape, device)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-
-        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
-        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
-
-        _, past_key_values = self.paligemma_with_expert.forward(
-            attention_mask=prefix_att_2d_masks_4d,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=True,
+        # ---- Classifier-free guidance (CFGRL) setup ------------------------------
+        # If a cfg scale and unconditional prompt tokens are provided, we build a
+        # *second* prefix (unconditional / no advantage tag) and combine the two
+        # velocity fields at every denoising step, mirroring cfgrl.py:
+        #   vels = unc_vels + cfg * (cond_vels - unc_vels)
+        cfg_scale = kwargs.get("cfg_scale")
+        uncond_tokens = kwargs.get("uncond_tokens")
+        uncond_masks = kwargs.get("uncond_masks")
+        cfg_enabled = (
+            cfg_scale is not None
+            and float(cfg_scale) != 1.0
+            and uncond_tokens is not None
+            and uncond_masks is not None
         )
+
+        # Conditional prefix (the prompt that already carries e.g. "Advantage: positive").
+        prefix_pad_masks, past_key_values = self._encode_prefix(images, img_masks, tokens, masks)
+
+        # Unconditional prefix (original prompt, no advantage tag). Encoded once.
+        uncond_prefix_pad_masks = None
+        uncond_past_key_values = None
+        if cfg_enabled:
+            uncond_prefix_pad_masks, uncond_past_key_values = self._encode_prefix(
+                images, img_masks, uncond_tokens, uncond_masks
+            )
 
         dt = -1.0 / num_steps
 
@@ -825,19 +844,36 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             time = 1.0 + step * dt
             time_tensor = torch.tensor(time, dtype=torch.float32, device=device).expand(bsize)
 
+            # Base velocity callable. With CFG enabled, this returns the guided
+            # combination of conditional and unconditional velocities (CFGRL).
+            # With CFG disabled, it returns the plain conditional velocity.
             def denoise_step_partial_call(input_x_t, current_timestep=time_tensor):
-                return self.denoise_step(
+                cond_v = self.denoise_step(
                     prefix_pad_masks=prefix_pad_masks,
                     past_key_values=past_key_values,
                     x_t=input_x_t,
                     timestep=current_timestep,
                 )
+                if not cfg_enabled:
+                    return cond_v
+                uncond_v = self.denoise_step(
+                    prefix_pad_masks=uncond_prefix_pad_masks,
+                    past_key_values=uncond_past_key_values,
+                    x_t=input_x_t,
+                    timestep=current_timestep,
+                )
+                # CFGRL velocity-space combination (per denoising step).
+                return uncond_v + cfg_scale * (cond_v - uncond_v)
 
             if self._rtc_enabled():
                 inference_delay = kwargs.get("inference_delay")
                 prev_chunk_left_over = kwargs.get("prev_chunk_left_over")
                 execution_horizon = kwargs.get("execution_horizon")
 
+                # RTC wraps the (already CFG-combined) base velocity, adding
+                # PiGDM prefix-inpainting guidance on top. CFG is the inner
+                # operator (which policy to follow), RTC the outer one (stay
+                # continuous with the previously committed prefix).
                 v_t = self.rtc_processor.denoise_step(
                     x_t=x_t,
                     prev_chunk_left_over=prev_chunk_left_over,
@@ -855,6 +891,29 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 self.rtc_processor.track(time=time, x_t=x_t, v_t=v_t)
 
         return x_t
+
+    def _encode_prefix(self, images, img_masks, tokens, masks):
+        """Embed a prompt prefix and run a single forward pass to fill the KV cache.
+
+        Returns the prefix pad masks and the resulting ``past_key_values`` that the
+        per-step ``denoise_step`` reuses. Factored out so that classifier-free
+        guidance can encode a conditional and an unconditional prefix independently.
+        """
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, tokens, masks)
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+
+        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
+        self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+
+        _, past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=True,
+        )
+        return prefix_pad_masks, past_key_values
 
     def denoise_step(
         self,
