@@ -209,9 +209,10 @@ class TokenizerProcessorStep(ObservationProcessorStep):
         new_observation[OBS_LANGUAGE_TOKENS] = tokenized_prompt["input_ids"]
         new_observation[OBS_LANGUAGE_ATTENTION_MASK] = tokenized_prompt["attention_mask"].to(dtype=torch.bool)
 
-        # Build the per-token subtask loss mask from the offset mapping. A token
-        # belongs to the subtask span iff it is a real (non-empty) token whose
-        # character offsets fall fully inside the recorded "{subtask};" span.
+        # Build the per-token subtask loss mask from the offset mapping.
+        # We allow left-edge overlap so the first subtask token is kept even
+        # when it includes leading whitespace before span_start.
+        # Right edge is still constrained to stay inside the recorded span.
         if subtask_char_span is not None:
             offsets = tokenized_prompt["offset_mapping"]  # (B, L, 2) character offsets
             tok_start = offsets[..., 0]
@@ -223,7 +224,7 @@ class TokenizerProcessorStep(ObservationProcessorStep):
                 [int(s[1]) for s in subtask_char_span], device=tok_start.device
             ).unsqueeze(1)
             is_real_token = tok_end > tok_start
-            loss_mask = is_real_token & (tok_start >= span_start) & (tok_end <= span_end)
+            loss_mask = is_real_token & (tok_end > span_start) & (tok_end <= span_end)
             new_observation[OBS_LANGUAGE_SUBTASK_LOSS_MASK] = loss_mask.to(dtype=torch.bool)
 
         return new_observation

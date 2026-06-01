@@ -152,9 +152,10 @@ def update_policy(
             output_dict = {}
 
         if enable_subtask_ce:
-            logits = output_dict.pop("subtask_logits", None)
-            target_tokens = output_dict.pop("subtask_targets", None)
-            target_mask = output_dict.pop("subtask_target_mask", None)
+            # Keep raw subtask outputs in output_dict so the train loop can decode and log predictions.
+            logits = output_dict.get("subtask_logits", None)
+            target_tokens = output_dict.get("subtask_targets", None)
+            target_mask = output_dict.get("subtask_target_mask", None)
             if logits is None or target_tokens is None or target_mask is None:
                 raise AttributeError(
                     "Current policy did not return subtask outputs from forward(). "
@@ -211,6 +212,26 @@ def update_policy(
     train_metrics.lr = optimizer.param_groups[0]["lr"]
     train_metrics.update_s = time.perf_counter() - start_time
     return train_metrics, output_dict
+
+
+def _get_input_tokenizer(preprocessor: Any) -> Any | None:
+    for processor_step in getattr(preprocessor, "steps", []):
+        tokenizer = getattr(processor_step, "input_tokenizer", None)
+        if tokenizer is not None:
+            return tokenizer
+    return None
+
+
+def _decode_subtask_predictions(logits: torch.Tensor, target_mask: torch.Tensor, tokenizer: Any) -> list[str]:
+    predicted_token_ids = logits.argmax(dim=-1).detach().cpu()
+    valid_token_mask = target_mask.to(dtype=torch.bool).detach().cpu()
+
+    decoded_predictions: list[str] = []
+    for token_ids, token_mask in zip(predicted_token_ids, valid_token_mask, strict=False):
+        sample_token_ids = token_ids[token_mask].tolist()
+        decoded_predictions.append(tokenizer.decode(sample_token_ids, skip_special_tokens=True).strip())
+
+    return decoded_predictions
 
 
 @parser.wrap()
@@ -397,6 +418,12 @@ def train(
         **processor_kwargs,
         **postprocessor_kwargs,
     )
+    subtask_tokenizer = _get_input_tokenizer(preprocessor) if cfg.enable_subtask_ce else None
+    if cfg.enable_subtask_ce and subtask_tokenizer is None and is_main_process:
+        logging.warning(
+            "Subtask CE is enabled but no input tokenizer was found in preprocessor steps; "
+            "predicted subtask text logging will be skipped."
+        )
 
     if is_main_process:
         logging.info("Creating optimizer and scheduler")
@@ -571,6 +598,17 @@ def train(
             subtask_loss_mask_key=cfg.subtask_loss_mask_key,
         )
         if cfg.enable_subtask_ce:
+            subtask_logits = output_dict.pop("subtask_logits", None)
+            subtask_target_mask = output_dict.pop("subtask_target_mask", None)
+            output_dict.pop("subtask_targets", None)
+            if is_main_process and (step == 0 or (step + 1) % 100 == 0):
+                if subtask_tokenizer is not None and subtask_logits is not None and subtask_target_mask is not None:
+                    predicted_subtasks = _decode_subtask_predictions(
+                        subtask_logits,
+                        subtask_target_mask,
+                        subtask_tokenizer,
+                    )
+                    logging.info("Predicted subtask(step %d): %s", step + 1, predicted_subtasks)
             policy_loss_val = output_dict.get("policy_loss")
             subtask_ce_loss_val = output_dict.get("subtask_ce_loss")
             if policy_loss_val is not None:

@@ -36,11 +36,13 @@ ENGLISH_SUBTASK_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]*$")
 # 设为空列表 [] 可回退到原有交互式流程（首条轨迹输入名称 + 同 task 后续轨迹复用）。
 # 命名须符合 ENGLISH_SUBTASK_PATTERN：仅允许字母/数字/空格/下划线/连字符，不能有标点。
 BUILTIN_SUBTASK_TEMPLATE: list[str] = [
-    "Fill the portafilter with ground coffee",
-    "Tamp the coffee grounds",
-    "Lock the portafilter onto the machine",
+    "Pick up the portafilter and place it under the coffee grinder",
+    "Fill the portafilter with ground coffee",#拿到压粉器算在这里
+    "Tamp the coffee grounds", #放下咖啡松开夹子抬手算在这里
+    "Lock the portafilter onto the machine",#压粉器归位算在这里
     "Pour milk into the cup",
-    "Brew coffee and place the cup on the coaster",
+    "Brew coffee",#放回牛奶杯算在这里
+    "Place the cup on the coaster",#松开夹子抬手算在这里
     "Detach and rinse the portafilter then return it",
 ]
 
