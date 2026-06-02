@@ -27,6 +27,7 @@ import torch
 from accelerate import Accelerator
 from termcolor import colored
 from torch.optim import Optimizer
+from torch import Tensor
 
 from lerobot.configs import parser
 from lerobot.configs.train import TrainPipelineConfig
@@ -57,6 +58,76 @@ from lerobot.utils.utils import (
     has_method,
     init_logging,
 )
+
+
+def _slice_first_batch_item(batch: Any) -> Any:
+    if isinstance(batch, Tensor):
+        return batch[:1]
+    if isinstance(batch, dict):
+        return {key: _slice_first_batch_item(value) for key, value in batch.items()}
+    if isinstance(batch, list):
+        return batch[:1]
+    if isinstance(batch, tuple):
+        return batch[:1]
+    return batch
+
+
+def _compute_second_diff_metrics(action_chunk: Tensor, prefix: str) -> dict[str, float]:
+    action_chunk = action_chunk.detach().to(torch.float32).cpu()
+    if action_chunk.ndim != 3 or action_chunk.shape[1] < 3:
+        return {}
+
+    second_diff = torch.diff(torch.diff(action_chunk, dim=1), dim=1)
+    l2 = torch.linalg.vector_norm(second_diff, dim=-1)
+    abs_mean = second_diff.abs().mean()
+    linf = second_diff.abs().amax(dim=-1)
+
+    return {
+        f"{prefix}_second_diff_l2_mean": float(l2.mean().item()),
+        f"{prefix}_second_diff_l2_max": float(l2.max().item()),
+        f"{prefix}_second_diff_abs_mean": float(abs_mean.item()),
+        f"{prefix}_second_diff_linf_mean": float(linf.mean().item()),
+    }
+
+
+def _compute_pi05_smoothness_metrics(
+    *,
+    policy: PreTrainedPolicy,
+    batch: Any,
+    postprocessor,
+    accelerator: Accelerator,
+) -> dict[str, float]:
+    policy_module = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
+    if getattr(policy_module.config, "type", None) != "pi05":
+        return {}
+    if not has_method(policy_module, "predict_action_chunk"):
+        return {}
+
+    sample_batch = _slice_first_batch_item(batch)
+    chunk_size = int(getattr(policy_module.config, "chunk_size", 0))
+    max_action_dim = int(getattr(policy_module.config, "max_action_dim", 0))
+    device = next(policy_module.parameters()).device
+    noise_generator = torch.Generator(device=device)
+    noise_generator.manual_seed(0)
+    fixed_noise = torch.randn(
+        (1, chunk_size, max_action_dim),
+        generator=noise_generator,
+        device=device,
+        dtype=torch.float32,
+    )
+
+    was_training = policy_module.training
+    policy_module.eval()
+    with torch.inference_mode():
+        pred_chunk_normalized = policy_module.predict_action_chunk(sample_batch, noise=fixed_noise)
+        pred_chunk_post = postprocessor(pred_chunk_normalized)
+    if was_training:
+        policy_module.train()
+
+    metrics = {}
+    metrics.update(_compute_second_diff_metrics(pred_chunk_normalized, "pred_action_chunk_norm"))
+    metrics.update(_compute_second_diff_metrics(pred_chunk_post, "pred_action_chunk_post"))
+    return metrics
 
 
 def update_policy(
@@ -557,6 +628,14 @@ def train(
                 wandb_log_dict = train_tracker.to_dict()
                 if output_dict:
                     wandb_log_dict.update(output_dict)
+                wandb_log_dict.update(
+                    _compute_pi05_smoothness_metrics(
+                        policy=policy,
+                        batch=batch,
+                        postprocessor=postprocessor,
+                        accelerator=accelerator,
+                    )
+                )
                 # Log RA-BC statistics if enabled
                 if rabc_weights is not None:
                     rabc_stats = rabc_weights.get_stats()
