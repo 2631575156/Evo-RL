@@ -16,6 +16,10 @@ set -euo pipefail
 # Optional TD curriculum: progress-only for first K steps, then TD+progress:
 #   --value.td_start_step=10000
 # Task-only prompt (no joint state in language): --value.include_state_in_prompt=false
+# Optional encoder freeze (defaults: both trainable):
+#   --value.freeze_vision_encoder=true
+#   --value.freeze_language_model=true
+# Equivalent to freezing both encoders: --value.freeze_vlm_backbone=true
 #
 # After training, visualize predicted values (overlay videos under output_dir/viz/):
 #   ./scripts/vis_value_rise.sh \
@@ -34,15 +38,15 @@ accelerate launch \
   --value.scheduler_warmup_steps=2000 \
   --value.scheduler_decay_steps=50000 \
   --value.scheduler_decay_lr=2.5e-6 \
-  --value.value_failure_reward=-0.2 \
+  --value.freeze_vision_encoder=true \
   --batch_size=16 \
   --steps=50000 \
-  --save_freq=5000 \
+  --save_freq=2500 \
   --save_checkpoint=true \
   --wandb.enable=true  \
   --wandb.disable_artifact=true  \
-  --job_name=value_rise_model_fail02_cluster3 \
+  --job_name=value_rise_model_freeze_vision_cluster4 \
   --dataset.repo_id=socks6000 \
   --dataset.root=/mnt/data3/dataset/lerobot_socks_sft3000_auto1300_vr800/ \
   --dataset.trajectory_types='[expert,autonomous]' \
-  --output_dir=outputs/value_train/rise_value_fail02
+  --output_dir=outputs/value_train/rise_value_freeze_vision

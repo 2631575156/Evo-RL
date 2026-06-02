@@ -47,6 +47,8 @@ class RiseValueConfig(PreTrainedConfig):
     p_mask_ego_state: float = 1.0
     apply_blur_visual_aug: bool = True
     apply_shape_visual_aug: bool = False
+    freeze_vision_encoder: bool = False
+    freeze_language_model: bool = False
     freeze_vlm_backbone: bool = False
 
     n_future: int = 1
@@ -105,6 +107,9 @@ class RiseValueConfig(PreTrainedConfig):
             self.norm_stats_path = str(Path(self.norm_stats_path).expanduser())
         self._validate_trajectory_type_list("progress_trajectory_types", self.progress_trajectory_types)
         self._validate_trajectory_type_list("td_trajectory_types", self.td_trajectory_types)
+        if self.freeze_vlm_backbone:
+            object.__setattr__(self, "freeze_vision_encoder", True)
+            object.__setattr__(self, "freeze_language_model", True)
 
     @staticmethod
     def _validate_trajectory_type_list(field_name: str, values: list[str]) -> None:
@@ -179,5 +184,7 @@ class RiseValueConfig(PreTrainedConfig):
             p_mask_ego_state=self.p_mask_ego_state,
             apply_blur_visual_aug=self.apply_blur_visual_aug,
             apply_shape_visual_aug=self.apply_shape_visual_aug,
+            freeze_vision_encoder=self.freeze_vision_encoder,
+            freeze_language_model=self.freeze_language_model,
             freeze_vlm_backbone=self.freeze_vlm_backbone,
         )

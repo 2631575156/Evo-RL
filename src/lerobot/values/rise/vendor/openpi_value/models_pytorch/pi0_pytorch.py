@@ -2,6 +2,7 @@ import logging
 import math
 import json
 import time as time_module
+from contextlib import nullcontext
 
 import torch
 from torch import Tensor
@@ -198,7 +199,12 @@ class PI0Pytorch(nn.Module):
         # * one of [False, 'v1', 'v2']
         # * v1 still has bug
         
-        self.freeze_vlm_backbone = getattr(config, "freeze_vlm_backbone", False)  # * Whether to freeze the VLM weights during training.
+        self.freeze_vision_encoder = getattr(config, "freeze_vision_encoder", False)
+        self.freeze_language_model = getattr(config, "freeze_language_model", False)
+        self.freeze_vlm_backbone = getattr(config, "freeze_vlm_backbone", False)
+        if self.freeze_vlm_backbone:
+            self.freeze_vision_encoder = True
+            self.freeze_language_model = True
         
         # * TD args
         # * only in training mode.
@@ -251,13 +257,32 @@ class PI0Pytorch(nn.Module):
         except ImportError:
             raise ValueError(msg) from None
 
-        
-        if self.freeze_vlm_backbone:
-            self.paligemma_with_expert.paligemma.eval()
-            for params in self.paligemma_with_expert.paligemma.parameters():
-                params.requires_grad = False
-            logging.info("Froze VLM weights in PI0Pytorch model.")
 
+        self._apply_encoder_freeze()
+
+    @staticmethod
+    def _freeze_module(module: nn.Module) -> None:
+        module.eval()
+        for param in module.parameters():
+            param.requires_grad = False
+
+    def _apply_encoder_freeze(self) -> None:
+        paligemma = self.paligemma_with_expert.paligemma
+        if self.freeze_vision_encoder:
+            self._freeze_module(paligemma.vision_tower)
+            logging.info("Froze vision encoder in PI0Pytorch model.")
+        if self.freeze_language_model:
+            self._freeze_module(paligemma.language_model)
+            logging.info("Froze language model in PI0Pytorch model.")
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        paligemma = self.paligemma_with_expert.paligemma
+        if self.freeze_vision_encoder:
+            paligemma.vision_tower.eval()
+        if self.freeze_language_model:
+            paligemma.language_model.eval()
+        return self
 
     # * tested, the same
     def init_target_model(self):
@@ -382,7 +407,12 @@ class PI0Pytorch(nn.Module):
             def image_embed_func(img):
                 return self.paligemma_with_expert.embed_image(img)
 
-            img_emb = self._apply_checkpoint(image_embed_func, img)
+            vision_context = torch.no_grad() if self.freeze_vision_encoder else nullcontext()
+            with vision_context:
+                if self.freeze_vision_encoder:
+                    img_emb = self.paligemma_with_expert.embed_image(img)
+                else:
+                    img_emb = self._apply_checkpoint(image_embed_func, img)
 
             bsize, num_img_embs = img_emb.shape[:2]
 
@@ -398,7 +428,12 @@ class PI0Pytorch(nn.Module):
             lang_emb_dim = lang_emb.shape[-1]
             return lang_emb * math.sqrt(lang_emb_dim)
 
-        lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
+        language_context = torch.no_grad() if self.freeze_language_model else nullcontext()
+        with language_context:
+            if self.freeze_language_model:
+                lang_emb = lang_embed_func(lang_tokens)
+            else:
+                lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
 
         embs.append(lang_emb)
         pad_masks.append(lang_masks)

@@ -435,6 +435,83 @@ def test_rise_config_trajectory_loss_types():
         RiseValueConfig(device="cpu", td_trajectory_types=["invalid"])
 
 
+def test_rise_config_freeze_vlm_backbone_alias():
+    cfg = RiseValueConfig(device="cpu", freeze_vlm_backbone=True)
+    assert cfg.freeze_vision_encoder is True
+    assert cfg.freeze_language_model is True
+
+
+def test_rise_config_to_pi0_config_passes_freeze_flags():
+    cfg = RiseValueConfig(
+        device="cpu",
+        freeze_vision_encoder=True,
+        freeze_language_model=False,
+    )
+    pi0_cfg = cfg.to_pi0_config()
+    assert pi0_cfg.freeze_vision_encoder is True
+    assert pi0_cfg.freeze_language_model is False
+
+
+def _encoder_requires_grad(model, encoder_name: str) -> bool:
+    paligemma = model.paligemma_with_expert.paligemma
+    encoder = getattr(paligemma, encoder_name)
+    return any(param.requires_grad for param in encoder.parameters())
+
+
+@pytest.fixture
+def rise_pi0_factory():
+    ensure_openpi_value_path()
+    from openpi_value.models_pytorch.pi0_pytorch import PI0Pytorch
+
+    def _build(**config_kwargs):
+        config = RiseValueConfig(device="cpu", dtype="float32", **config_kwargs).to_pi0_config()
+        model = PI0Pytorch.__new__(PI0Pytorch)
+        torch.nn.Module.__init__(model)
+        model.config = config
+        model.freeze_vision_encoder = getattr(config, "freeze_vision_encoder", False)
+        model.freeze_language_model = getattr(config, "freeze_language_model", False)
+        if getattr(config, "freeze_vlm_backbone", False):
+            model.freeze_vision_encoder = True
+            model.freeze_language_model = True
+        model.paligemma_with_expert = SimpleNamespace(
+            paligemma=SimpleNamespace(
+                vision_tower=torch.nn.Linear(4, 4),
+                language_model=torch.nn.Linear(4, 4),
+            ),
+            gemma_expert=torch.nn.Linear(4, 4),
+        )
+        model._apply_encoder_freeze()
+        return model
+
+    return _build
+
+
+def test_rise_pi0_freeze_vision_encoder(rise_pi0_factory):
+    model = rise_pi0_factory(freeze_vision_encoder=True, freeze_language_model=False)
+    assert not _encoder_requires_grad(model, "vision_tower")
+    assert _encoder_requires_grad(model, "language_model")
+    assert any(param.requires_grad for param in model.paligemma_with_expert.gemma_expert.parameters())
+
+
+def test_rise_pi0_freeze_language_model(rise_pi0_factory):
+    model = rise_pi0_factory(freeze_vision_encoder=False, freeze_language_model=True)
+    assert _encoder_requires_grad(model, "vision_tower")
+    assert not _encoder_requires_grad(model, "language_model")
+
+
+def test_rise_pi0_freeze_vlm_backbone_alias(rise_pi0_factory):
+    model = rise_pi0_factory(freeze_vlm_backbone=True)
+    assert not _encoder_requires_grad(model, "vision_tower")
+    assert not _encoder_requires_grad(model, "language_model")
+
+
+def test_rise_pi0_train_keeps_frozen_encoders_in_eval(rise_pi0_factory):
+    model = rise_pi0_factory(freeze_vision_encoder=True, freeze_language_model=True)
+    model.train(True)
+    assert not model.paligemma_with_expert.paligemma.vision_tower.training
+    assert not model.paligemma_with_expert.paligemma.language_model.training
+
+
 def test_rise_batch_to_transition_preserves_metadata():
     batch = {
         OBS_STATE: torch.zeros(2, 4),

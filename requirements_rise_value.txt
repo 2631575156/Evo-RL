@@ -1,0 +1,42 @@
+# Extra dependencies for RISE value model training in Evo-RL.
+# Target env: evo-rl-zsj (Evo-RL base packages already installed).
+# Source of truth: RISE/policy_and_value/policy_offline_and_value/pyproject.toml
+#   + import tracing of Evo-RL/src/lerobot/values/rise/vendor/openpi_value/*
+#
+# One-shot install:
+#   conda activate evo-rl-zsj
+#   pip install -r requirements_rise_value.txt
+#
+# ---------------------------------------------------------------------------
+# Core runtime deps (currently missing in evo-rl-zsj)
+# ---------------------------------------------------------------------------
+
+# Quantile normalization stats (openpi_value/shared/normalize.py)
+numpydantic>=1.6.6
+
+# PaliGemma tokenizer (openpi_value/models/tokenizer.py)
+sentencepiece>=0.2.0
+
+# Download/cache PaliGemma tokenizer from gs:// via fsspec
+# Pin gcsfs to match the existing fsspec==2025.9.0 in evo-rl-zsj.
+gcsfs==2025.9.0
+tqdm-loggable>=0.2
+
+# tokenizer.py imports these at module level (even though PaligemmaTokenizer
+# does not use them at runtime); without them import fails.
+jax[cuda12]==0.5.3
+orbax-checkpoint==0.11.13
+
+# gemma_pytorch.py imports pytest for a type hint (pytest.Cache).
+pytest>=8.3.4
+
+# Default RiseValueConfig has apply_blur_visual_aug=True; preprocessing raises
+# ImportError without kornia when blur augmentation is enabled.
+kornia>=0.8.0
+
+# ---------------------------------------------------------------------------
+# Optional (not required for default train_value_rise_gemma.sh)
+# ---------------------------------------------------------------------------
+# kornia is required by default config; only skip if you pass
+# --value.apply_blur_visual_aug=false
+
