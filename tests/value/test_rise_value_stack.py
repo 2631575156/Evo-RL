@@ -671,6 +671,76 @@ def test_rise_policy_forward_and_update_with_mock_pi0(rise_policy):
     mock_pi0.update_target_network.assert_called_once()
 
 
+def test_rise_policy_defers_td_when_td_start_step_positive():
+    mock_pi0 = MagicMock(TD_learning=True, target_model=None, p_with_progress_loss=0.5)
+    with patch("lerobot.values.rise.modeling_rise.ensure_openpi_value_path"):
+        import sys
+        import types
+
+        pi0_module = types.ModuleType("openpi_value.models_pytorch.pi0_pytorch")
+        pi0_module.PI0Pytorch = MagicMock(return_value=mock_pi0)
+        with patch.dict(sys.modules, {"openpi_value.models_pytorch.pi0_pytorch": pi0_module}):
+            policy = RiseValuePolicy(
+                RiseValueConfig(device="cpu", value_TD_learning=True, td_start_step=1000)
+            )
+            policy.pi0 = mock_pi0
+
+    assert policy._td_learning is False
+    assert mock_pi0.TD_learning is False
+
+
+def test_rise_policy_set_td_learning_active_enables_td(rise_policy):
+    policy = rise_policy
+    mock_pi0 = policy.pi0
+    mock_pi0.TD_learning = False
+    mock_pi0.target_model = None
+    mock_pi0.p_with_progress_loss = 0.5
+    policy._td_learning = False
+    policy._config_p_with_progress_loss = 0.5
+
+    active = policy.set_td_learning_active(True)
+
+    assert active is True
+    assert policy._td_learning is True
+    assert mock_pi0.TD_learning is True
+    assert mock_pi0.p_with_progress_loss == 0.5
+    mock_pi0.init_target_model.assert_called_once()
+
+
+def test_rise_policy_set_td_learning_active_disable_forces_progress(rise_policy):
+    policy = rise_policy
+    mock_pi0 = policy.pi0
+    policy._td_learning = True
+    mock_pi0.TD_learning = True
+    mock_pi0.p_with_progress_loss = 0.5
+
+    active = policy.set_td_learning_active(False)
+
+    assert active is False
+    assert policy._td_learning is False
+    assert mock_pi0.TD_learning is False
+    assert mock_pi0.p_with_progress_loss == 1.0
+
+
+def test_rise_policy_set_td_learning_active_respects_disabled_config(rise_policy):
+    policy = rise_policy
+    policy.config.value_TD_learning = False
+    policy._td_learning = False
+    mock_pi0 = policy.pi0
+    mock_pi0.TD_learning = False
+
+    active = policy.set_td_learning_active(True)
+
+    assert active is False
+    assert policy._td_learning is False
+    mock_pi0.init_target_model.assert_not_called()
+
+
+def test_rise_config_rejects_negative_td_start_step():
+    with pytest.raises(ValueError, match="td_start_step"):
+        RiseValueConfig(device="cpu", td_start_step=-1)
+
+
 def test_rise_save_pretrained_writes_target(rise_policy, tmp_path: Path):
     policy = rise_policy
     policy.pi0.target_model = MagicMock()

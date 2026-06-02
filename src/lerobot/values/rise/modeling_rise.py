@@ -242,7 +242,32 @@ class RiseValuePolicy(PreTrainedPolicy):
         from openpi_value.models_pytorch.pi0_pytorch import PI0Pytorch
 
         self.pi0 = PI0Pytorch(config.to_pi0_config())
+        self._config_p_with_progress_loss = config.p_with_progress_loss
         self._td_learning = bool(config.value_TD_learning and config.with_value_head)
+        if self._td_learning and config.td_start_step > 0:
+            self._td_learning = False
+            self.pi0.TD_learning = False
+
+    def set_td_learning_active(self, active: bool) -> bool:
+        """Enable or disable TD loss at runtime (used for progress-only curriculum warmup)."""
+        if not (self.config.value_TD_learning and self.config.with_value_head):
+            return False
+
+        if active == self._td_learning:
+            return self._td_learning
+
+        if active:
+            self._td_learning = True
+            self.pi0.TD_learning = True
+            self.pi0.p_with_progress_loss = self._config_p_with_progress_loss
+            if getattr(self.pi0, "target_model", None) is None:
+                self.pi0.init_target_model()
+        else:
+            self._td_learning = False
+            self.pi0.TD_learning = False
+            self.pi0.p_with_progress_loss = 1.0
+
+        return self._td_learning
 
     @classmethod
     def from_pretrained(
@@ -296,8 +321,14 @@ class RiseValuePolicy(PreTrainedPolicy):
         else:
             safetensors.torch.load_model(instance.pi0, model_file, strict=False)
 
-        if instance._td_learning:
-            instance.pi0.init_target_model()
+        if instance._td_learning or (
+            target_file is not None and cfg.value_TD_learning and cfg.with_value_head
+        ):
+            if getattr(instance.pi0, "target_model", None) is None:
+                instance.pi0.init_target_model()
+            if target_file is not None:
+                instance._td_learning = True
+                instance.pi0.TD_learning = True
 
         target_model = getattr(instance.pi0, "target_model", None)
         if target_file is not None and target_model is not None:

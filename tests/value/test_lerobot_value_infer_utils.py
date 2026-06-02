@@ -2,11 +2,13 @@
 
 import numpy as np
 
+from lerobot.scripts.value_annotate_utils import (
+    binarize_advantages,
+    compute_task_thresholds,
+)
 from lerobot.scripts.lerobot_value_infer import (
-    _binarize_advantages,
     _compute_dense_rewards_from_targets,
     _compute_n_step_advantages,
-    _compute_task_thresholds,
 )
 
 
@@ -43,9 +45,9 @@ def test_compute_task_thresholds_and_binarize_with_interventions():
     advantages = np.array([-0.4, -0.1, 0.3, -0.2, 0.2], dtype=np.float32)
     interventions = np.array([0, 1, 0, 0, 0], dtype=np.float32)
 
-    thresholds = _compute_task_thresholds(task_indices, advantages, positive_ratio=0.5)
+    thresholds = compute_task_thresholds(task_indices, advantages, positive_ratio=0.5)
 
-    indicators = _binarize_advantages(
+    indicators = binarize_advantages(
         task_indices=task_indices,
         advantages=advantages,
         thresholds=thresholds,

@@ -51,6 +51,8 @@ class RiseValueConfig(PreTrainedConfig):
 
     n_future: int = 1
     suboptimal_progress_multiplier: float = 1.0
+    # Training schedule: steps before enabling TD loss (0 = TD from start).
+    td_start_step: int = 0
 
     # Loss masks by trajectory type
     progress_trajectory_types: list[str] = field(default_factory=lambda: [TRAJECTORY_EXPERT])
@@ -95,6 +97,8 @@ class RiseValueConfig(PreTrainedConfig):
         super().__post_init__()
         if self.n_future < 0:
             raise ValueError("'value.n_future' must be >= 0.")
+        if self.td_start_step < 0:
+            raise ValueError("'value.td_start_step' must be >= 0.")
         if self.action_horizon <= 0:
             raise ValueError("'value.action_horizon' must be > 0.")
         if self.norm_stats_path is not None:

@@ -161,7 +161,12 @@ def value_rise_train(
     if cfg.value.pretrained_path and not cfg.resume and is_main_process:
         logging.info("Initializing RISE target network from pretrained weights.")
         unwrapped = value_model
-        if hasattr(unwrapped, "pi0") and getattr(unwrapped.pi0, "TD_learning", False):
+        td_start_step = getattr(cfg.value, "td_start_step", 0)
+        if (
+            hasattr(unwrapped, "pi0")
+            and getattr(unwrapped.pi0, "TD_learning", False)
+            and td_start_step == 0
+        ):
             if getattr(unwrapped.pi0, "target_model", None) is None:
                 unwrapped.pi0.init_target_model()
 
@@ -291,14 +296,42 @@ def value_rise_train(
         logging.info(
             f"Start RISE value training on a fixed dataset, with effective batch size: {effective_batch_size}"
         )
+        td_start_step = getattr(cfg.value, "td_start_step", 0)
+        if td_start_step > 0:
+            logging.info(
+                "TD loss curriculum: progress-only for steps 0-%d, then TD+progress from step %d.",
+                td_start_step - 1,
+                td_start_step,
+            )
+        if td_start_step >= cfg.steps:
+            logging.warning(
+                "value.td_start_step=%d >= steps=%d; TD loss will never be enabled.",
+                td_start_step,
+                cfg.steps,
+            )
 
     logged_first_prompt = False
+    td_learning_was_active = step >= getattr(cfg.value, "td_start_step", 0)
 
     for _ in range(step, cfg.steps):
         start_time = time.perf_counter()
         batch = next(dl_iter)
         if value_raw_batch_hook is not None:
             batch = value_raw_batch_hook(batch, step)
+
+        unwrapped_value = accelerator.unwrap_model(value_model, keep_fp32_wrapper=True)
+        td_start_step = getattr(cfg.value, "td_start_step", 0)
+        td_learning_active = False
+        if has_method(unwrapped_value, "set_td_learning_active"):
+            td_learning_active = unwrapped_value.set_td_learning_active(step >= td_start_step)
+        if is_main_process and td_learning_active and not td_learning_was_active:
+            logging.info(
+                "Enabling TD loss at step %d (td_start_step=%d).",
+                step,
+                td_start_step,
+            )
+        td_learning_was_active = td_learning_active
+
         batch = preprocessor(batch)
 
         if is_main_process and not logged_first_prompt and cfg.value.task_field in batch:
@@ -336,6 +369,7 @@ def value_rise_train(
                 wandb_log_dict = train_tracker.to_dict()
                 if output_dict:
                     wandb_log_dict.update(output_dict)
+                wandb_log_dict["td_learning_active"] = float(td_learning_active)
                 wandb_logger.log_dict(wandb_log_dict, step)
             train_tracker.reset_averages()
 

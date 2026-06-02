@@ -17,13 +17,13 @@ cd "${REPO_ROOT}"
 accelerate launch \
   --mixed_precision=bf16 \
   -m lerobot.scripts.lerobot_value_rise_viz \
-  --inference.checkpoint_path=outputs/value_train/rise_value_example/checkpoints/020000/pretrained_model \
+  --inference.checkpoint_path=outputs/value_train/rise_value_nostate/checkpoints/last/pretrained_model \
   --dataset.repo_id=socks6000 \
   --dataset.root=/mnt/data3/dataset/lerobot_socks_sft3000_auto1300_vr800/ \
   --viz.enable=true \
   --viz.num=10 \
   --seed=1000 \
   --viz.video_keys=observation.images.base \
-  --viz.show-advantage=true \
-  --compute-advantage=true \
-  --output_dir=outputs/value_viz/rise_value_example/ckpt20k/
+  --viz.show_advantage=true \
+  --compute_advantage=true \
+  --output_dir=outputs/value_viz/rise_value_nostate/ckpt18k/
