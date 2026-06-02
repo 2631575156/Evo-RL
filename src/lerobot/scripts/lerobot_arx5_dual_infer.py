@@ -452,6 +452,33 @@ def _serialize_dual_arm_targets(
     return action_vector
 
 
+def _record_dual_policy_handoff_frame(
+    *,
+    left_arm: ARX5ArmClient,
+    right_arm: ARX5ArmClient,
+    cameras: dict[str, Any],
+    recorder: TrainRawEpisodeRecorder | None,
+) -> None:
+    """Append a one-frame policy hold segment immediately before VR handoff."""
+    if recorder is None or not recorder.recording_active:
+        return
+
+    record_timestamp = time.perf_counter() if recorder.debug_timestamp else None
+    observation = _build_dual_observation(left_arm=left_arm, right_arm=right_arm, cameras=cameras)
+    hold_action = {key: float(observation[key]) for key in STATE_KEYS}
+
+    if not recorder.is_segment_active():
+        recorder.start_policy_segment()
+
+    recorder.record_policy_step(
+        action_dict=hold_action,
+        observation=observation,
+        record_timestamp=record_timestamp,
+    )
+    recorder.finish_active_segment()
+    logger.info("已在进入 VR 前补录 1 帧 policy handoff 静止帧。")
+
+
 def _home_dual_arms_after_camera_failure(
     *,
     left_arm: ARX5ArmClient,
@@ -1194,11 +1221,62 @@ def _run_vr_teleop_session(
             key = vr_keyboard.get_key()
             if key == "x":
                 logger.info("检测到 [X]：正在退出 VR 遥操作并返回推理。")
+                self._record_vr_exit_handoff_frame()
                 stop_event = getattr(self, "_stop_event", None)
                 if stop_event is not None:
                     stop_event.set()
                 return True
             return False
+
+        def _record_vr_exit_handoff_frame(self) -> None:
+            """Append one final VR hold frame before leaving the VR camera/control loop."""
+            if getattr(self, "_recorded_vr_exit_handoff_frame", False):
+                return
+            if recorder is None or not recorder.recording_active or not recorder.is_segment_active():
+                return
+
+            images = _poll_vr_camera_frames(
+                self,
+                camera_names=recorder.camera_names,
+                teleop_to_local=None,
+            )
+            self._last_vr_images.update(images)
+            images_complete = all(camera_name in self._last_vr_images for camera_name in recorder.camera_names)
+            if not images_complete:
+                return
+
+            q_cmd_by_arm: dict[str, np.ndarray] = {}
+            gripper_by_arm: dict[str, float] = {}
+            for arm_name in ARM_ORDER:
+                controller = self.arm_controllers.get(arm_name)
+                q_cmd = self._hold_joint_targets.get(arm_name)
+                if q_cmd is None and controller is not None:
+                    q_cmd = np.asarray(controller.get_joint_positions()[:6], dtype=np.float64)
+                if q_cmd is None:
+                    return
+                q_cmd_by_arm[arm_name] = np.asarray(q_cmd, dtype=np.float64)
+
+                gripper_config = self.manipulator_config[arm_name]["gripper_config"]
+                joint_name = gripper_config["joint_names"][0]
+                gripper_by_arm[arm_name] = float(self.gripper_pos_target[arm_name][joint_name])
+
+            action_vector = _serialize_dual_arm_targets(
+                q_cmd_by_arm=q_cmd_by_arm,
+                gripper_by_arm=gripper_by_arm,
+            )
+            full_images = {
+                camera_name: self._last_vr_images[camera_name]
+                for camera_name in recorder.camera_names
+            }
+            record_timestamp = time.perf_counter() if recorder.debug_timestamp else None
+            recorder.record_vr_step(
+                action_vector=action_vector,
+                state_vector=action_vector,
+                images=full_images,
+                record_timestamp=record_timestamp,
+            )
+            self._recorded_vr_exit_handoff_frame = True
+            logger.info("已在退出 VR 前补录 1 帧 VR exit handoff 静止帧。")
 
         def _hold_frozen_command(self) -> None:
             """Hold pre-VR joint targets; ignore VR activation (used during camera warmup)."""
@@ -1220,6 +1298,8 @@ def _run_vr_teleop_session(
             self._initial_gripper_by_arm: dict[str, float] = {}
             self._vr_gripper_hold_until_trigger = {arm_name: True for arm_name in self.can_ports}
             self._last_vr_images: dict[str, np.ndarray] = {}
+            self._recorded_first_vr_static_frame = False
+            self._recorded_vr_exit_handoff_frame = False
             for arm_name in ARM_ORDER:
                 if arm_name not in self.can_ports:
                     continue
@@ -1294,6 +1374,54 @@ def _run_vr_teleop_session(
             if not getattr(self, "_vr_arm_control_enabled", True):
                 self._hold_frozen_command()
                 return
+
+            if recorder is not None and recorder.recording_active:
+                grip_active = _is_any_vr_arm_active(self.active)
+                if grip_active and not self._recorded_first_vr_static_frame:
+                    images = _poll_vr_camera_frames(
+                        self,
+                        camera_names=recorder.camera_names,
+                        teleop_to_local=None,
+                    )
+                    self._last_vr_images.update(images)
+                    images_complete = all(
+                        camera_name in self._last_vr_images for camera_name in recorder.camera_names
+                    )
+                    if images_complete:
+                        if not recorder.is_segment_active():
+                            logger.info("VR 手柄已握持：先补录 1 帧 VR handoff 静止帧。")
+                            recorder.start_vr_segment()
+                            recorder.mark_vr_takeover()
+
+                        hold_gripper_by_arm: dict[str, float] = {}
+                        for arm_name in ARM_ORDER:
+                            gripper_config = self.manipulator_config[arm_name]["gripper_config"]
+                            joint_name = gripper_config["joint_names"][0]
+                            hold_gripper_by_arm[arm_name] = float(
+                                self._initial_gripper_by_arm.get(
+                                    arm_name,
+                                    self.gripper_pos_target[arm_name][joint_name],
+                                )
+                            )
+                        hold_action = _serialize_dual_arm_targets(
+                            q_cmd_by_arm=self._hold_joint_targets,
+                            gripper_by_arm=hold_gripper_by_arm,
+                        )
+                        full_images = {
+                            camera_name: self._last_vr_images[camera_name]
+                            for camera_name in recorder.camera_names
+                        }
+                        record_timestamp = time.perf_counter() if recorder.debug_timestamp else None
+                        recorder.record_vr_step(
+                            action_vector=hold_action,
+                            state_vector=hold_action,
+                            images=full_images,
+                            record_timestamp=record_timestamp,
+                        )
+                        self._recorded_first_vr_static_frame = True
+                    self._hold_frozen_command()
+                    return
+
             q_cmd_by_arm: dict[str, np.ndarray] = {}
             gripper_by_arm: dict[str, float] = {}
             for arm_name, controller in self.arm_controllers.items():
@@ -1324,8 +1452,11 @@ def _run_vr_teleop_session(
             grip_active = _is_any_vr_arm_active(self.active)
             if not grip_active:
                 if recorder.is_segment_active():
+                    self._record_vr_exit_handoff_frame()
                     logger.info("VR 手柄已松开：暂停原始 VR 录制。")
                     recorder.finish_active_segment()
+                    self._recorded_first_vr_static_frame = False
+                    self._recorded_vr_exit_handoff_frame = False
                 vr_bridge.clear()
                 return
 
@@ -1738,6 +1869,12 @@ def main() -> None:
                     joint_vel_recorder=joint_vel_recorder,
                 )
                 if vr_req:
+                    _record_dual_policy_handoff_frame(
+                        left_arm=left_arm,
+                        right_arm=right_arm,
+                        cameras=cameras,
+                        recorder=raw_recorder,
+                    )
                     left_arm, right_arm = _run_vr_teleop_session(
                         left_arm=left_arm,
                         right_arm=right_arm,
@@ -1746,6 +1883,12 @@ def main() -> None:
                         camera_specs=camera_specs,
                         keyboard=keyboard,
                         args=args,
+                        recorder=raw_recorder,
+                    )
+                    _record_dual_policy_handoff_frame(
+                        left_arm=left_arm,
+                        right_arm=right_arm,
+                        cameras=cameras,
                         recorder=raw_recorder,
                     )
                     policy.reset()
