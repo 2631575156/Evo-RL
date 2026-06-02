@@ -79,14 +79,22 @@ def _compute_second_diff_metrics(action_chunk: Tensor, prefix: str) -> dict[str,
 
     second_diff = torch.diff(torch.diff(action_chunk, dim=1), dim=1)
     l2 = torch.linalg.vector_norm(second_diff, dim=-1)
-    abs_mean = second_diff.abs().mean()
-    linf = second_diff.abs().amax(dim=-1)
 
     return {
         f"{prefix}_second_diff_l2_mean": float(l2.mean().item()),
-        f"{prefix}_second_diff_l2_max": float(l2.max().item()),
-        f"{prefix}_second_diff_abs_mean": float(abs_mean.item()),
-        f"{prefix}_second_diff_linf_mean": float(linf.mean().item()),
+    }
+
+
+def _compute_first_diff_metrics(action_chunk: Tensor, prefix: str) -> dict[str, float]:
+    action_chunk = action_chunk.detach().to(torch.float32).cpu()
+    if action_chunk.ndim != 3 or action_chunk.shape[1] < 2:
+        return {}
+
+    first_diff = torch.diff(action_chunk, dim=1)
+    l2 = torch.linalg.vector_norm(first_diff, dim=-1)
+
+    return {
+        f"{prefix}_first_diff_l2_mean": float(l2.mean().item()),
     }
 
 
@@ -98,10 +106,13 @@ def _compute_pi05_smoothness_metrics(
     accelerator: Accelerator,
 ) -> dict[str, float]:
     policy_module = accelerator.unwrap_model(policy, keep_fp32_wrapper=True)
+    metrics: dict[str, float] = {}
     if getattr(policy_module.config, "type", None) != "pi05":
-        return {}
+        metrics["pred_action_chunk_smoothness_logged"] = 0.0
+        return metrics
     if not has_method(policy_module, "predict_action_chunk"):
-        return {}
+        metrics["pred_action_chunk_smoothness_logged"] = 0.0
+        return metrics
 
     sample_batch = _slice_first_batch_item(batch)
     chunk_size = int(getattr(policy_module.config, "chunk_size", 0))
@@ -117,16 +128,35 @@ def _compute_pi05_smoothness_metrics(
     )
 
     was_training = policy_module.training
-    policy_module.eval()
-    with torch.inference_mode():
-        pred_chunk_normalized = policy_module.predict_action_chunk(sample_batch, noise=fixed_noise)
-        pred_chunk_post = postprocessor(pred_chunk_normalized)
-    if was_training:
-        policy_module.train()
+    try:
+        policy_module.eval()
+        with torch.inference_mode():
+            if has_method(policy_module, "predict_action_chunk"):
+                pred_chunk_normalized = policy_module.predict_action_chunk(sample_batch, noise=fixed_noise)
+            else:
+                images, img_masks = policy_module._preprocess_images(sample_batch)
+                tokens = sample_batch["observation.language.tokenized"]
+                masks = sample_batch["observation.language.attention_mask"]
+                pred_chunk_normalized = policy_module.model.sample_actions(
+                    images,
+                    img_masks,
+                    tokens,
+                    masks,
+                    noise=fixed_noise,
+                )
+            pred_chunk_post = postprocessor(pred_chunk_normalized)
+        metrics.update(_compute_first_diff_metrics(pred_chunk_normalized, "pred_action_chunk_norm"))
+        metrics.update(_compute_second_diff_metrics(pred_chunk_normalized, "pred_action_chunk_norm"))
+        metrics.update(_compute_first_diff_metrics(pred_chunk_post, "pred_action_chunk_post"))
+        metrics.update(_compute_second_diff_metrics(pred_chunk_post, "pred_action_chunk_post"))
+        metrics["pred_action_chunk_smoothness_logged"] = 1.0
+    except Exception as error:
+        logging.warning("Failed to compute pi05 smoothness metrics at log step: %s", error)
+        metrics["pred_action_chunk_smoothness_logged"] = 0.0
+    finally:
+        if was_training:
+            policy_module.train()
 
-    metrics = {}
-    metrics.update(_compute_second_diff_metrics(pred_chunk_normalized, "pred_action_chunk_norm"))
-    metrics.update(_compute_second_diff_metrics(pred_chunk_post, "pred_action_chunk_post"))
     return metrics
 
 
